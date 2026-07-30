@@ -58,6 +58,26 @@ This generates three professional charts:
 - **Rebuild time**: Index reconstruction performance
 - **Coverage verification**: 100% index coverage validation
 
+### Field Query Fast-Path Benchmark
+
+`benchmark_high_selectivity.py` isolates field-query (`FieldQuery`)
+performance across selectivity levels — queries matching ~1%, 5%, 50%,
+and 90% of the rows — for both Memory and CSV storage. It targets the
+binary-search fast path in `Index._search_field_fast_path`, which is most
+beneficial for low-selectivity queries and converges to roughly
+break-even at high selectivity (see `comparison.txt` for why).
+
+```bash
+python benchmark_high_selectivity.py
+```
+
+This writes `performance_results_high_selectivity.json` (system info,
+timestamp, and per-size/per-query `time_ms`/`qps`/`selectivity_pct`
+for both storage types). `comparison.txt` documents a before/after run
+of this script across a change to the field-query search path, with the
+speedup ratios per selectivity level and the caveats behind the
+high-selectivity numbers.
+
 ## Customization
 
 Modify benchmark parameters in the script:

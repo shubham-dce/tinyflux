@@ -11,7 +11,17 @@ handling, usually as an input to a storage retrieval.
 
 from datetime import datetime, timezone
 import operator
-from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from tinyflux.queries import SimpleQuery, CompoundQuery, Query
 from .point import FieldSet, FieldValue, Point, TagSet
@@ -106,6 +116,12 @@ class Index:
     Attributes:
         empty: Index contains no items (used in testing).
         valid: Index represents current state of TinyFlux.
+
+    A per field-key cache of sorted values backs a binary-search fast path
+    for relational field queries (==, !=, <, <=, >, >=). The cache is built
+    lazily on first use of a given field key and is invalidated (dropped
+    entirely, not incrementally updated) whenever the underlying, unsorted
+    ``_fields`` index changes via insert, remove, or update.
     """
 
     _num_items: int
@@ -115,6 +131,13 @@ class Index:
     _timestamps: List[float]
     _valid: bool
     _storage_pos_sorted_by_ts: List[int]
+    # Lazily-built, per field-key caches used by the binary-search fast path
+    # in `_search_field_fast_path`. Keyed by field key; a key's absence
+    # means the cache is stale/unbuilt for that field and must be rebuilt
+    # via `_ensure_field_sorted` before use.
+    _sorted_field_values: Dict[str, List[Union[int, float]]]
+    _sorted_field_positions: Dict[str, List[int]]
+    _none_field_positions: Dict[str, Set[int]]
 
     def __init__(self, valid: bool = True) -> None:
         """Initialize an Index.
@@ -131,6 +154,9 @@ class Index:
         self._timestamps = []
         self._valid = valid
         self._storage_pos_sorted_by_ts = []
+        self._sorted_field_values = {}
+        self._sorted_field_positions = {}
+        self._none_field_positions = {}
 
     @property
     def empty(self) -> bool:
@@ -516,6 +542,11 @@ class Index:
     def _insert_fields(self, idx: int, fields: FieldSet) -> None:
         """Index a field value.
 
+        Invalidates the sorted-field fast-path cache (see
+        `_ensure_field_sorted`) for each affected field key, since the
+        insertion changes its value distribution and the cache would
+        otherwise go stale.
+
         Args:
             idx: Index of the point.
             fields: Dict of Field key/vals.
@@ -525,6 +556,46 @@ class Index:
                 self._fields[field_key] = [(idx, field_value)]
             else:
                 self._fields[field_key].append((idx, field_value))
+
+            self._sorted_field_values.pop(field_key, None)
+            self._sorted_field_positions.pop(field_key, None)
+            self._none_field_positions.pop(field_key, None)
+
+        return
+
+    def _ensure_field_sorted(self, field_key: str) -> None:
+        """Build and cache the sorted-value view of a field key, if needed.
+
+        Powers the binary-search fast path in `_search_field_fast_path`.
+        The unsorted `_fields` index is the source of truth; this method
+        derives, for a given field key, its numeric values sorted
+        ascending (`_sorted_field_values`) along with the storage position
+        each sorted value came from (`_sorted_field_positions`), plus the
+        set of storage positions holding an explicit `None` value for that
+        field (`_none_field_positions`). None values are excluded from the
+        sorted list since they are not orderable relative to numbers.
+
+        A no-op if the cache already exists for `field_key`. Callers (and
+        `_insert_fields`/`_remove_fields`/`_update_fields`/`_reset`) are
+        responsible for popping/clearing the cache when `_fields` changes.
+
+        Args:
+            field_key: Field key to build the sorted cache for.
+        """
+        if field_key in self._sorted_field_values:
+            return
+
+        items = self._fields.get(field_key, [])
+
+        numeric_pairs = [
+            (value, idx) for idx, value in items if value is not None
+        ]
+        none_positions = {idx for idx, value in items if value is None}
+        numeric_pairs.sort(key=lambda pair: pair[0])
+
+        self._sorted_field_values[field_key] = [v for v, _ in numeric_pairs]
+        self._sorted_field_positions[field_key] = [i for _, i in numeric_pairs]
+        self._none_field_positions[field_key] = none_positions
 
         return
 
@@ -587,10 +658,35 @@ class Index:
 
         self._valid = True
 
+        self._sorted_field_values = {}
+        self._sorted_field_positions = {}
+        self._none_field_positions = {}
+
         return
+
+    # Operators supported by the binary-search fast path in
+    # `_search_field_fast_path`. Any other operator (e.g. `.test()`,
+    # `.exists()`) falls back to the linear scan in `_search_fields`.
+    _FAST_PATH_OPERATORS = (
+        operator.eq,
+        operator.ne,
+        operator.lt,
+        operator.le,
+        operator.gt,
+        operator.ge,
+    )
 
     def _search_fields(self, query: SimpleQuery) -> Set[int]:
         """Search the index for field matches.
+
+        For the relational operators in `_FAST_PATH_OPERATORS`, results
+        are resolved via `_search_field_fast_path`, which binary-searches
+        a sorted cache of the field's values instead of evaluating the
+        query predicate against every stored value. This is fastest for
+        low/medium-selectivity queries; see `performance_tests/
+        comparison.txt` for measured speedups and caveats at high
+        selectivity. All other operators (e.g. `.test()`, `.exists()`)
+        fall back to a linear scan.
 
         Args:
             query: A SimpleQuery instance.
@@ -599,6 +695,10 @@ class Index:
             A list of candidates by index value.
         """
         rst_items: Set[int] = set([])
+
+        op = query._operator
+        rhs = query._rhs
+        use_fast_path = op in self._FAST_PATH_OPERATORS
 
         for field_key, items in self._fields.items():
             # Transform the key. We're only concerned with whether or not a
@@ -609,11 +709,119 @@ class Index:
             except Exception:
                 continue
 
+            if use_fast_path:
+                rst_items |= self._search_field_fast_path(field_key, op, rhs)
+                continue
+
             for idx, test_value in items:
                 if query._test(test_value):
                     rst_items.add(idx)
 
         return rst_items
+
+    def _search_field_fast_path(
+        self, field_key: str, op: Callable[..., bool], rhs: Any
+    ) -> Set[int]:
+        """Resolve a relational field query via binary search.
+
+        Ensures the sorted-value cache for `field_key` is built (see
+        `_ensure_field_sorted`), then uses `tinyflux.utils.find_eq`/
+        `find_lt`/`find_le`/`find_gt`/`find_ge` to locate the boundary of
+        matching values in O(log n) instead of testing every stored value.
+        The matching slice of storage positions is materialized into the
+        returned set, so overall cost is O(log n + k) where k is the
+        number of matches.
+
+        `None` field values are never orderable, so `<`, `<=`, `>`, `>=`
+        against a `None` rhs, or against a field that only has `None`
+        values, return an empty set; `==`/`!=` against `None` are handled
+        by comparing against `_none_field_positions` directly.
+
+        Args:
+            field_key: Field key being queried.
+            op: One of the operators in `_FAST_PATH_OPERATORS`.
+            rhs: Right-hand side value the field is compared against.
+
+        Returns:
+            Set of storage positions matching `field_key <op> rhs`.
+        """
+        if rhs is None and op in (
+            operator.lt,
+            operator.le,
+            operator.gt,
+            operator.ge,
+        ):
+            return set([])
+
+        self._ensure_field_sorted(field_key)
+
+        values = self._sorted_field_values[field_key]
+        positions = self._sorted_field_positions[field_key]
+        none_positions = self._none_field_positions[field_key]
+
+        if op == operator.eq:
+            if rhs is None:
+                return set(none_positions)
+
+            return self._find_equal_positions(values, positions, rhs)
+
+        if op == operator.ne:
+            if rhs is None:
+                return set(positions)
+
+            equal_positions = self._find_equal_positions(values, positions, rhs)
+
+            # Every numeric value that isn't a match, plus every None
+            # value, since None is never equal to a number.
+            return (set(positions) - equal_positions) | none_positions
+
+        if op == operator.lt:
+            match = find_lt(values, rhs)
+            return set([]) if match is None else set(positions[: match + 1])
+
+        if op == operator.le:
+            match = find_le(values, rhs)
+            return set([]) if match is None else set(positions[: match + 1])
+
+        if op == operator.gt:
+            match = find_gt(values, rhs)
+            return set([]) if match is None else set(positions[match:])
+
+        # op == operator.ge
+        match = find_ge(values, rhs)
+        return set([]) if match is None else set(positions[match:])
+
+    @staticmethod
+    def _find_equal_positions(
+        values: List[Union[int, float]], positions: List[int], rhs: Any
+    ) -> Set[int]:
+        """Return all storage positions whose sorted value equals rhs.
+
+        `find_eq` locates a single matching index via binary search;
+        since `values` may contain duplicates of `rhs`, this walks
+        forward from that index to collect every adjacent duplicate.
+
+        Args:
+            values: Field values for a field key, sorted ascending.
+            positions: Storage positions, parallel to `values` (i.e.
+                `positions[i]` is the storage position of `values[i]`).
+            rhs: Value to match.
+
+        Returns:
+            Set of storage positions where the field value equals `rhs`.
+        """
+        match = find_eq(values, rhs)
+        if match is None:
+            return set([])
+
+        results = {positions[match]}
+        match += 1
+
+        while match < len(values) and values[match] == rhs:
+            results.add(positions[match])
+            match += 1
+
+        return results
 
     def _search_helper(self, query: Optional[Query]) -> IndexResult:
         """Return an IndexResult from a parsed query.
@@ -823,6 +1031,11 @@ class Index:
     def _remove_fields(self, r_items: Set[int]) -> None:
         """Remove indices from fields index.
 
+        Drops the entire sorted-field fast-path cache (for all field
+        keys, not just those touched by `r_items`) since storage
+        positions shift after a removal; it will be lazily rebuilt on
+        next query via `_ensure_field_sorted`.
+
         Args:
             r_items: A set of indices to remove.
         """
@@ -834,6 +1047,10 @@ class Index:
                 new_fields[field_key] = new_items
 
         self._fields = new_fields
+
+        self._sorted_field_values = {}
+        self._sorted_field_positions = {}
+        self._none_field_positions = {}
 
         return
 
@@ -897,6 +1114,10 @@ class Index:
     def _update_fields(self, u_items: Dict[int, int]) -> None:
         """Update fields index.
 
+        Drops the entire sorted-field fast-path cache, since the storage
+        positions it references may have changed; it will be lazily
+        rebuilt on next query via `_ensure_field_sorted`.
+
         Args:
             u_items: A mapping of old indices to new indices.
         """
@@ -905,6 +1126,10 @@ class Index:
                 (u_items[i[0]], i[1]) if i[0] in u_items else i
                 for i in old_items
             ]
+
+        self._sorted_field_values = {}
+        self._sorted_field_positions = {}
+        self._none_field_positions = {}
 
         return
 

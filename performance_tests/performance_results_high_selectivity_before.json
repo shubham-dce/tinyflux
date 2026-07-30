@@ -1,0 +1,172 @@
+{
+  "system_info": {
+    "platform": "Linux-6.17.0-35-generic-x86_64-with-glibc2.39",
+    "processor": "x86_64",
+    "python_version": "3.12.3",
+    "cpu_count": "4",
+    "cpu_count_logical": "4",
+    "memory_gb": "15.5",
+    "architecture": "64bit"
+  },
+  "timestamp": "2026-07-30T19:32:19.317833",
+  "memory_storage": {
+    "10,000": {
+      "field_filter_1pct": {
+        "time_ms": 1.9,
+        "qps": 514,
+        "results_count": 111,
+        "selectivity_pct": 1.1
+      },
+      "field_filter_5pct": {
+        "time_ms": 2.4,
+        "qps": 418,
+        "results_count": 500,
+        "selectivity_pct": 5.0
+      },
+      "field_filter_50pct": {
+        "time_ms": 14.5,
+        "qps": 68,
+        "results_count": 4999,
+        "selectivity_pct": 50.0
+      },
+      "field_filter_90pct": {
+        "time_ms": 13.8,
+        "qps": 72,
+        "results_count": 8976,
+        "selectivity_pct": 89.8
+      }
+    },
+    "50,000": {
+      "field_filter_1pct": {
+        "time_ms": 11.0,
+        "qps": 90,
+        "results_count": 491,
+        "selectivity_pct": 1.0
+      },
+      "field_filter_5pct": {
+        "time_ms": 12.7,
+        "qps": 78,
+        "results_count": 2460,
+        "selectivity_pct": 4.9
+      },
+      "field_filter_50pct": {
+        "time_ms": 48.2,
+        "qps": 20,
+        "results_count": 24833,
+        "selectivity_pct": 49.7
+      },
+      "field_filter_90pct": {
+        "time_ms": 75.6,
+        "qps": 13,
+        "results_count": 44927,
+        "selectivity_pct": 89.9
+      }
+    },
+    "100,000": {
+      "field_filter_1pct": {
+        "time_ms": 25.5,
+        "qps": 39,
+        "results_count": 985,
+        "selectivity_pct": 1.0
+      },
+      "field_filter_5pct": {
+        "time_ms": 27.1,
+        "qps": 36,
+        "results_count": 4977,
+        "selectivity_pct": 5.0
+      },
+      "field_filter_50pct": {
+        "time_ms": 97.3,
+        "qps": 10,
+        "results_count": 49918,
+        "selectivity_pct": 49.9
+      },
+      "field_filter_90pct": {
+        "time_ms": 155.1,
+        "qps": 6,
+        "results_count": 89987,
+        "selectivity_pct": 90.0
+      }
+    }
+  },
+  "csv_storage": {
+    "10,000": {
+      "field_filter_1pct": {
+        "time_ms": 16.9,
+        "qps": 59,
+        "results_count": 83,
+        "selectivity_pct": 0.8
+      },
+      "field_filter_5pct": {
+        "time_ms": 18.9,
+        "qps": 52,
+        "results_count": 490,
+        "selectivity_pct": 4.9
+      },
+      "field_filter_50pct": {
+        "time_ms": 46.4,
+        "qps": 21,
+        "results_count": 4957,
+        "selectivity_pct": 49.6
+      },
+      "field_filter_90pct": {
+        "time_ms": 71.4,
+        "qps": 13,
+        "results_count": 9060,
+        "selectivity_pct": 90.6
+      }
+    },
+    "50,000": {
+      "field_filter_1pct": {
+        "time_ms": 88.5,
+        "qps": 11,
+        "results_count": 506,
+        "selectivity_pct": 1.0
+      },
+      "field_filter_5pct": {
+        "time_ms": 97.8,
+        "qps": 10,
+        "results_count": 2466,
+        "selectivity_pct": 4.9
+      },
+      "field_filter_50pct": {
+        "time_ms": 262.2,
+        "qps": 3,
+        "results_count": 24955,
+        "selectivity_pct": 49.9
+      },
+      "field_filter_90pct": {
+        "time_ms": 446.6,
+        "qps": 2,
+        "results_count": 44980,
+        "selectivity_pct": 90.0
+      }
+    },
+    "100,000": {
+      "field_filter_1pct": {
+        "time_ms": 187.3,
+        "qps": 5,
+        "results_count": 1050,
+        "selectivity_pct": 1.1
+      },
+      "field_filter_5pct": {
+        "time_ms": 196.3,
+        "qps": 5,
+        "results_count": 5180,
+        "selectivity_pct": 5.2
+      },
+      "field_filter_50pct": {
+        "time_ms": 538.3,
+        "qps": 1,
+        "results_count": 49935,
+        "selectivity_pct": 49.9
+      },
+      "field_filter_90pct": {
+        "time_ms": 878.2,
+        "qps": 1,
+        "results_count": 89970,
+        "selectivity_pct": 90.0
+      }
+    }
+  }
+}

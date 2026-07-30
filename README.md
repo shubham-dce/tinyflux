@@ -187,6 +187,25 @@ TinyFlux automatic indexing provides:
 - **100% coverage**: All points indexed for optimal query performance
 - **Automatic maintenance**: Index updates during batch operations
 
+### Field Query Fast Path
+
+Relational `FieldQuery` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) use a
+binary-search fast path: each field key's values are sorted and cached
+once (lazily, on first query, and invalidated on writes to that field),
+then searched in O(log n) instead of testing every stored value.
+
+- Low/medium-selectivity queries (matching ~1-5% of rows) see the biggest
+  win: **1.5x-1.9x faster** on Memory storage across 10K-100K points.
+- CSV storage sees a smaller, flatter **~1.0x-1.1x** improvement at every
+  selectivity level, since disk I/O for the matched rows dominates over
+  index lookup time.
+- **Caveat**: at high selectivity (~50-90% of rows matching), the speedup
+  shrinks to roughly break-even (0.97x-1.04x on Memory storage), because
+  materializing a result set that's most of the table dominates the cost
+  either way — the binary search only saves time *locating* matches, not
+  *collecting* them. See [`performance_tests/comparison.txt`](performance_tests/comparison.txt)
+  for the full before/after benchmark and a detailed explanation.
+
 ## Optimization Recommendations
 
 **For Maximum Write Throughput:**
