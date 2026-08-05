@@ -1,6 +1,13 @@
 Changelog
 =========
 
+Unreleased
+^^^^^^^^^^
+
+**New Features:**
+
+* Added an optional ``on_duplicate`` argument to ``insert(...)`` and ``insert_multiple([...])`` (and their ``Measurement`` equivalents) for deduplication and upsert. Two Points are duplicates when their time, measurement, and complete tag set match; supported modes are ``"skip"``, ``"overwrite"``, and ``"raise"``. Default behavior (``on_duplicate=None``) is unchanged.
+
 v1.2.0 - January 26, 2026
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 

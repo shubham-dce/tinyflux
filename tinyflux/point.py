@@ -22,11 +22,27 @@ Usage:
 """
 
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional, Sequence, Union
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 TagSet = Dict[str, Optional[str]]
 FieldValue = Union[int, float, None]
 FieldSet = Dict[str, FieldValue]
+
+# Identity used to detect duplicate Points when inserting with 'on_duplicate'.
+# Two Points are the same when their time, measurement, and complete tag
+# set are all equal. Fields are not part of the identity.
+PointIdentity = Tuple[
+    Optional[datetime], str, FrozenSet[Tuple[str, Optional[str]]]
+]
 
 
 def validate_tags(tags: Any) -> None:
@@ -407,3 +423,15 @@ class Point:
             validate_fields(kwargs["fields"])
 
         return
+
+
+def point_identity(point: Point) -> PointIdentity:
+    """Build the identity key used to detect duplicate Points on insert.
+
+    Args:
+        point: The Point to build an identity for.
+
+    Returns:
+        A hashable (time, measurement, tags) tuple.
+    """
+    return (point.time, point.measurement, frozenset(point.tags.items()))

@@ -42,12 +42,33 @@ Example:
 ... )
 >>> db.insert(p)
 
+Handling Duplicates
+--------------------
+
+By default, ``insert(...)`` and ``insert_multiple([...])`` always append, even if a Point with the same time, measurement, and tags already exists. If you're capturing data from something that might retry or rerun (a sensor, a batch job), you can pass ``on_duplicate`` to control what happens instead:
+
+- ``"skip"`` - leave the existing Point alone, don't insert the new one.
+- ``"overwrite"`` - replace the existing Point's field values with the new ones.
+- ``"raise"`` - raise a ``ValueError`` instead of inserting.
+
+Two Points are considered duplicates when their **time**, **measurement**, and **complete tag set** match exactly - field values don't factor into it, since that's what ``"overwrite"`` is for.
+
+>>> db.insert(p, on_duplicate="skip")       # ignored if a duplicate exists
+>>> db.insert(p, on_duplicate="overwrite")  # replaces the existing point
+>>> db.insert(p, on_duplicate="raise")      # errors out on a duplicate
+
+This also works with ``insert_multiple([...])``, where it applies to duplicates within the batch itself as well as against what's already stored - ``"skip"`` keeps the first of a repeated identity, ``"overwrite"`` keeps the last.
+
+.. note::
+
+    Passing ``on_duplicate`` means TinyFlux has to check the incoming Points against what's already stored, so it isn't free - it reads existing data once and buffers the input you're inserting. If you don't need dedup, leave it out and inserts stay as fast and streaming as before.
+
 To recap, these are the two methods supporting the insertion of data.
 
-+-----------------------------------------------------------------------------+-----------------------------------------------------+
-| **Methods**                                                                 | **Description**                                     |
-+=============================================================================+=====================================================+
-| ``db.insert(point, compact_key_prefixes=False)``                            | Insert one Point into the database.                 |
-+-----------------------------------------------------------------------------+-----------------------------------------------------+
-| ``db.insert_multiple(points, compact_key_prefixes=False, batch_size=1000)`` | Insert multiple Points with configurable batching.  |
-+-----------------------------------------------------------------------------+-----------------------------------------------------+
++------------------------------------------------------------------------------------------------+----------------------------------------------------+
+| **Methods**                                                                                    | **Description**                                    |
++================================================================================================+====================================================+
+| ``db.insert(point, compact_key_prefixes=False, on_duplicate=None)``                            | Insert one Point into the database.                |
++------------------------------------------------------------------------------------------------+----------------------------------------------------+
+| ``db.insert_multiple(points, compact_key_prefixes=False, batch_size=1000, on_duplicate=None)`` | Insert multiple Points with configurable batching. |
++------------------------------------------------------------------------------------------------+----------------------------------------------------+

@@ -106,6 +106,18 @@ class Storage(ABC):  # pragma: no cover
         """Perform clean up ops."""
         ...
 
+    def _init_temp_storage(self) -> None:
+        """Initialize temporary storage.
+
+        No-op by default. Storages that support rewrite operations
+        (update, remove, overwrite-mode inserts) should override this.
+        """
+        ...
+
+    def _cleanup_temp_storage(self) -> None:
+        """Clean up temporary storage. No-op unless overridden."""
+        ...
+
     @abstractmethod
     def read(self) -> List[Point]:
         """Read from the store.
