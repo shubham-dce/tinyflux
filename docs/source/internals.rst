@@ -4,22 +4,28 @@ TinyFlux Internals
 Storage
 -------
 
-TinyFlux ships with two types of storage:
+TinyFlux ships with three types of storage:
 
-1. A CSV store with is persistent to disk, and 
-2. A memory store which lasts only as long as the process in which it was declared.
+1. A CSV store which is persistent to disk,
+2. A binary store which is also persistent to disk but takes up less space, and
+3. A memory store which lasts only as long as the process in which it was declared.
 
 To use the CSV store, pass a filepath during TinyFlux initialization.
 
 >>> my_database = "db.csv"
 >>> db = TinyFlux(my_database)
 
+To use the binary store:
+
+>>> from tinyflux import BinaryStorage
+>>> db = TinyFlux("db.tinyflux", storage=BinaryStorage)
+
 To use the memory store:
 
 >>> from tinyflux.storages import MemoryStorage
 >>> db = TinyFlux(storage=MemoryStorage)
 
-In nearly all cases, users should opt for the former as it persists the data on disk.
+In nearly all cases, users should opt for one of the disk-backed stores as they persist the data.
 
 The CSV format is familiar to most, but at its heart it's just a row-based datastore that supports sequential iteration and append-only writes.  Contrast this with JSON, which--while fast once loaded into memory--must be loaded entirely into memory and does not support appending.
 
@@ -27,6 +33,8 @@ The usage of CSV offers TinyFlux two distinct advantages for typical time-series
 
 1. Appends do not require reading of data, and occur in a constant amount of time regardless of the size of the underlying database.
 2. Sequential iteration allows for a full read of the data without having to simultaneously keep the entirety of the data store in memory all at once.  Logic can be performed on an individual row, and results kept or discarded as desired.
+
+``BinaryStorage`` shares the same append-only, sequentially-iterable design as CSV, just with each point packed into bytes instead of a text row. Smaller on disk, not human-readable.
 
 TinyFlux storage is also designed to be extensible.
 

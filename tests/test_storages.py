@@ -11,8 +11,8 @@ from typing import Any
 import pytest
 
 from tinyflux import TinyFlux, Point
-from tinyflux.queries import TagQuery
-from tinyflux.storages import CSVStorage, MemoryStorage, Storage
+from tinyflux.queries import FieldQuery, TagQuery
+from tinyflux.storages import BinaryStorage, CSVStorage, MemoryStorage, Storage
 
 random.seed()
 
@@ -667,3 +667,298 @@ def test_compact_key_prefixes(tmpdir):
     assert m._serialize_point(
         p, compact_key_prefixes=False
     ) == p._serialize_to_list(compact_key_prefixes=False)
+
+
+def test_binary_write_read(tmpdir):
+    """Test basic read/write to binary storage."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+    storage = BinaryStorage(path)
+    p = Point(time=datetime.now(timezone.utc), measurement="m")
+    storage.append([storage._serialize_point(p)])
+
+    assert [p] == storage.read()
+    storage.close()
+
+
+def test_binary_write_direct(tmpdir):
+    """Test _write with actual items."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+    storage = BinaryStorage(path)
+
+    p = Point(measurement="m")
+    storage._write([storage._serialize_point(p)])
+    storage.close()
+
+    storage = BinaryStorage(path)
+
+    assert len(storage) == 1
+    assert len(storage.read()) == 1
+
+    storage.close()
+
+
+def test_binary_round_trip_types(tmpdir):
+    """Test unicode, None tags/fields survive a reopen."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+
+    p1 = Point(
+        time=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        measurement="日本語",
+        tags={"city": "LA", "none_tag": None},
+        fields={"aqi": 112.0, "f": 1.5, "nf": None},
+    )
+    p2 = Point(measurement="m2", fields={"x": 2.0})
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    db.insert_multiple([p1, p2])
+    db.close()
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    points = db.all()
+    db.close()
+
+    assert len(points) == 2
+    assert points[0] == p1
+    assert points[1].measurement == "m2"
+    assert points[1].fields == {"x": 2.0}
+
+
+def test_binary_serialization_helpers(tmpdir):
+    """Test binary serialization helper methods."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+    storage = BinaryStorage(path)
+
+    naive = datetime(2021, 6, 1)
+    point = Point(time=naive, measurement="m")
+
+    body = storage._serialize_point(point)
+
+    decoded = storage._deserialize_storage_item(body)
+
+    assert storage._deserialize_measurement(body) == "m"
+    assert storage._deserialize_timestamp(body) == naive.replace(
+        tzinfo=timezone.utc
+    )
+    assert decoded.time == naive.replace(tzinfo=timezone.utc)
+    assert decoded.measurement == "m"
+
+    storage.close()
+
+
+def test_binary_encode_decode_no_time():
+    """Test encode/decode handles a point with no time."""
+    p = Point()
+    assert p.time is None
+
+    body = BinaryStorage._encode_point(p)
+    decoded = BinaryStorage._decode_point(body)
+
+    assert decoded.time is None
+    assert decoded.measurement == p.measurement
+
+
+def test_binary_initially_empty(tmpdir):
+    """Test _initially_empty flag on a fresh vs a populated file."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    assert db.storage._initially_empty
+    db.insert(Point(measurement="m"))
+    db.close()
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    assert not db.storage._initially_empty
+    assert len(db) == 1
+    db.close()
+
+
+def test_binary_update_and_remove(tmpdir):
+    """Test update/remove persist correctly for binary storage."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    db.insert_multiple(
+        [
+            Point(measurement="m", tags={"city": "LA"}),
+            Point(measurement="m", tags={"city": "SF"}),
+        ]
+    )
+    db.update(TagQuery().city == "LA", tags={"city": "NY"})
+    db.remove(TagQuery().city == "SF")
+    db.close()
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    points = db.all()
+    assert len(points) == 1
+    assert points[0].tags["city"] == "NY"
+    db.close()
+
+
+def test_binary_query_after_reopen(tmpdir):
+    """Test querying against a binary store reopened from disk."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    db.insert_multiple(
+        [
+            Point(measurement="m", fields={"x": 1.0}),
+            Point(measurement="m", fields={"x": 5.0}),
+        ]
+    )
+    db.close()
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    result = db.search(FieldQuery().x > 2.0)
+    assert len(result) == 1
+    db.close()
+
+
+def test_binary_bad_file_raises(tmpdir):
+    """Test that a non-tinyflux file raises ValueError on open."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+    with open(path, "wb") as f:
+        f.write(b"not a tinyflux file at all")
+
+    with pytest.raises(ValueError):
+        TinyFlux(path, storage=BinaryStorage)
+
+
+def test_binary_empty_and_header_only_files(tmpdir):
+    """Test opening a 0-byte file and a header-only file both work."""
+    path = os.path.join(tmpdir, "empty.tinyflux")
+    with open(path, "wb"):
+        pass
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    assert len(db) == 0
+    db.close()
+
+    path2 = os.path.join(tmpdir, "header_only.tinyflux")
+    with open(path2, "wb") as f:
+        f.write(BinaryStorage._MAGIC)
+
+    db = TinyFlux(path2, storage=BinaryStorage)
+    assert len(db) == 0
+    db.close()
+
+
+def test_binary_torn_write_is_skipped(tmpdir):
+    """Test that an interrupted write doesn't break reads.
+
+    A truncated trailing record should be skipped, not corrupt the rest.
+    """
+    path = os.path.join(tmpdir, "test.tinyflux")
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    db.insert(Point(measurement="m", fields={"x": 1.0}))
+    db.close()
+
+    # simulate a crash mid-append: a length prefix with nothing after it
+    with open(path, "ab") as f:
+        f.write(BinaryStorage._U32.pack(999))
+
+    db = TinyFlux(path, storage=BinaryStorage)
+    assert len(db) == 1
+    db.close()
+
+
+def test_binary_smaller_than_csv(tmpdir):
+    """Test binary storage takes up less disk space than CSV.
+
+    Same points inserted into both, binary file should end up smaller.
+    """
+    points = [
+        Point(
+            time=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            measurement="m",
+            tags={"city": "LA", "unit": "c"},
+            fields={"aqi": 112.0},
+        )
+        for _ in range(500)
+    ]
+
+    csv_path = os.path.join(tmpdir, "db.csv")
+    bin_path = os.path.join(tmpdir, "db.tinyflux")
+
+    db = TinyFlux(csv_path, storage=CSVStorage)
+    db.insert_multiple(points)
+    db.close()
+
+    db = TinyFlux(bin_path, storage=BinaryStorage)
+    db.insert_multiple(points)
+    db.close()
+
+    assert os.path.getsize(bin_path) < os.path.getsize(csv_path)
+
+
+def test_binary_create_dirs(tmpdir):
+    """Test create_dirs makes missing parent directories."""
+    path = os.path.join(tmpdir, "nested", "dir", "db.tinyflux")
+
+    db = TinyFlux(path, storage=BinaryStorage, create_dirs=True)
+    db.insert(Point(measurement="m"))
+    db.close()
+
+    assert os.path.exists(path)
+
+
+def test_binary_append_write_counters(tmpdir, binary_storage_with_counters):
+    """Test append/write counters for binary storage."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+
+    db = TinyFlux(path, auto_index=True, storage=binary_storage_with_counters)
+    db.insert(Point(measurement="m"))
+    assert db.storage.append_count == 1
+    assert db.storage.write_count == 0
+
+    db.remove_all()
+    assert db.storage.write_count == 1
+
+    db.close()
+
+
+def test_binary_can_append_read_write_checks(tmpdir):
+    """Test can_append/can_read/can_write raise for disallowed modes."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+    BinaryStorage(path).close()  # create the file first
+
+    read_only = BinaryStorage(path, access_mode="r")
+    with pytest.raises(IOError):
+        read_only.can_append
+    with pytest.raises(IOError):
+        read_only.can_write
+    assert read_only.can_read
+    read_only.close()
+
+    write_only = BinaryStorage(path, access_mode="w")
+    with pytest.raises(IOError):
+        write_only.can_read
+    assert write_only.can_append
+    assert write_only.can_write
+    write_only.close()
+
+
+def test_binary_temporary_storage_lifecycle(tmpdir):
+    """Test temporary storage initialization and cleanup."""
+    path = os.path.join(tmpdir, "test.tinyflux")
+    storage = BinaryStorage(path)
+
+    # Temporary appends should fail until initialized.
+    with pytest.raises(IOError):
+        storage.append([b"whatever"], temporary=True)
+
+    storage._swap_temp_with_primary()
+
+    storage._init_temp_storage()
+    temp_path = storage._temp_path
+
+    assert temp_path is not None
+    assert os.path.exists(temp_path)
+
+    storage._cleanup_temp_storage()
+
+    assert storage._temp_handle is None
+    assert storage._temp_path is None
+    assert not os.path.exists(temp_path)
+
+    storage.close()

@@ -31,6 +31,7 @@ Usage:
 from .database import TinyFlux
 from .point import Point
 from .queries import TagQuery, FieldQuery, MeasurementQuery, TimeQuery
+from .storages import BinaryStorage, CSVStorage, MemoryStorage, Storage
 
 __all__ = [
     "TinyFlux",
@@ -39,4 +40,8 @@ __all__ = [
     "FieldQuery",
     "MeasurementQuery",
     "TimeQuery",
+    "Storage",
+    "CSVStorage",
+    "MemoryStorage",
+    "BinaryStorage",
 ]

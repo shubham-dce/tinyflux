@@ -2,7 +2,7 @@
 
 import pytest
 
-from tinyflux.storages import CSVStorage, MemoryStorage
+from tinyflux.storages import BinaryStorage, CSVStorage, MemoryStorage
 
 
 class CSVStorageWithCounters(CSVStorage):  # pragma: no cover
@@ -45,6 +45,33 @@ class MemoryStorageWithCounters(MemoryStorage):  # pragma: no cover
         """Write with counter."""
         self.write_count += 1
         return super()._write(points)
+
+
+class BinaryStorageWithCounters(BinaryStorage):  # pragma: no cover
+    """BinaryStorage with some counters for read/write/append ops."""
+
+    def __init__(self, *args, **kwargs):
+        """Init this class."""
+        super().__init__(*args, **kwargs)
+        self.reindex_count = 0
+        self.write_count = 0
+        self.append_count = 0
+
+    def append(self, points):
+        """Append with counter."""
+        self.append_count += 1
+        return super().append(points)
+
+    def _write(self, points):
+        """Write with counter."""
+        self.write_count += 1
+        return super()._write(points)
+
+
+@pytest.fixture
+def binary_storage_with_counters():
+    """Return a BinaryStorage class with counters for read/write/append."""
+    return BinaryStorageWithCounters
 
 
 @pytest.fixture
