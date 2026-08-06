@@ -348,13 +348,14 @@ class TinyFlux:
         # Return value.
         got_point = None
 
-        # Search with help of the index.
+        # Search with help of the index. get_items_by_positions() reads
+        # only the candidate rows -- via the byte-offset table when one
+        # is valid for this storage, falling back to a full scan
+        # otherwise -- rather than scanning past every row to find them.
         if use_index:
-            for i, item in enumerate(self._storage):
-                # Not a candidate.
-                if i not in index_rst._items:
-                    continue
-
+            for _, item in self._storage.get_items_by_positions(
+                index_rst._items
+            ):
                 # Candidate, no further evaluation necessary.
                 got_point = self._storage._deserialize_storage_item(item)
                 break
@@ -697,9 +698,14 @@ class TinyFlux:
             print("Index already valid.")
             return
 
-        # Build the index.
+        # Build the index. Uses iter_for_reindex() rather than iterating
+        # self._storage directly so storage subclasses that maintain
+        # positional bookkeeping (e.g. CSVStorage's byte-offset table)
+        # can populate it from this same pass over the data, instead of
+        # a separate full pass.
         self._index.build(
-            self._storage._deserialize_storage_item(i) for i in self._storage
+            self._storage._deserialize_storage_item(i)
+            for i in self._storage.iter_for_reindex()
         )
 
         return
@@ -778,25 +784,16 @@ class TinyFlux:
         # Return value.
         found_points: List[Point] = []
 
-        # Search using help of index.
+        # Search using help of index. get_items_by_positions() reads
+        # only the matched rows instead of scanning the whole store.
         if use_index:
-            j = 0
-
-            for i, item in enumerate(self._storage):
-                # Not a candidate, skip.
-                if i not in index_rst._items:
-                    continue
-
+            for _, item in self._storage.get_items_by_positions(
+                index_rst.items
+            ):
                 # Match or candidate match.
                 found_points.append(
                     self._storage._deserialize_storage_item(item)
                 )
-
-                j += 1
-
-                # If we are out of items, break.
-                if j == len(index_rst._items):
-                    break
 
         # Search without index.
         else:
@@ -886,13 +883,11 @@ class TinyFlux:
             if not index_rst._items:
                 return []
 
-            j = 0
-
-            for i, item in enumerate(self._storage):
-                # Not in result set, skip.
-                if i not in index_rst._items:
-                    continue
-
+            # get_items_by_positions() reads only the matched rows
+            # instead of scanning the whole store.
+            for _, item in self._storage.get_items_by_positions(
+                index_rst.items
+            ):
                 _point = self._storage._deserialize_storage_item(item)
 
                 # Result set.
@@ -925,12 +920,6 @@ class TinyFlux:
                             result.append(None)
 
                 results.append(result)
-
-                j += 1
-
-                # If we are out of items, break.
-                if j == len(index_rst._items):
-                    break
 
         # Select without index.
         else:

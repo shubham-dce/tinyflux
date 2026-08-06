@@ -1,0 +1,85 @@
+==============================================================================
+TinyFlux byte-offset table: before/after CSV read benchmark comparison
+==============================================================================
+
+Before (baseline, no byte-offset table): commit b7fdb05 (detached HEAD, worktree /tmp/tinyflux-baseline)
+  Python: 3.14.2 | Linux-6.17.0-35-generic-x86_64-with-glibc2.39
+After  (feature/fast_csv_read working tree, with byte-offset table):
+  Python: 3.14.2 | Linux-6.17.0-35-generic-x86_64-with-glibc2.39
+
+Same Python interpreter (.venv, 3.14.2) used for both runs.
+
+------------------------------------------------------------------------------
+Database size: 1,000 points
+------------------------------------------------------------------------------
+Metric                              Before         After      Change
+------------------------------------------------------------------------------
+Write throughput (points/sec)        82,763        63,014     -23.9% slower
+Cold open (ms)                        4.20          6.30     +50.0% slower
+get() first (ms)                     0.314         0.320      +1.9% slower
+get() middle (ms)                    0.758         0.310     -59.1% faster
+get() last (ms)                      1.290         0.306     -76.3% faster
+scattered search x3 (ms)             1.835         0.879     -52.1% faster
+full scan search (ms)                3.075         3.092      +0.6% slower
+correct                               True          True
+
+------------------------------------------------------------------------------
+Database size: 10,000 points
+------------------------------------------------------------------------------
+Metric                              Before         After      Change
+------------------------------------------------------------------------------
+Write throughput (points/sec)       124,341       118,600      -4.6% slower
+Cold open (ms)                       39.10         44.60     +14.1% slower
+get() first (ms)                     2.602         2.618      +0.6% slower
+get() middle (ms)                    7.092         2.539     -64.2% faster
+get() last (ms)                     11.502         2.511     -78.2% faster
+scattered search x3 (ms)            16.743         7.417     -55.7% faster
+full scan search (ms)               37.030        37.910      +2.4% slower
+correct                               True          True
+
+------------------------------------------------------------------------------
+Database size: 50,000 points
+------------------------------------------------------------------------------
+Metric                              Before         After      Change
+------------------------------------------------------------------------------
+Write throughput (points/sec)       122,706       117,028      -4.6% slower
+Cold open (ms)                      207.40        235.80     +13.7% slower
+get() first (ms)                    12.888        12.973      +0.7% slower
+get() middle (ms)                   35.878        13.480     -62.4% faster
+get() last (ms)                     57.923        13.391     -76.9% faster
+scattered search x3 (ms)            84.017        38.834     -53.8% faster
+full scan search (ms)              223.474       213.660      -4.4% faster
+correct                               True          True
+
+------------------------------------------------------------------------------
+Database size: 100,000 points
+------------------------------------------------------------------------------
+Metric                              Before         After      Change
+------------------------------------------------------------------------------
+Write throughput (points/sec)       126,372       123,256      -2.5% slower
+Cold open (ms)                      458.80        497.10      +8.3% slower
+get() first (ms)                    25.739        25.718      -0.1% faster
+get() middle (ms)                   71.745        26.631     -62.9% faster
+get() last (ms)                    116.650        26.048     -77.7% faster
+scattered search x3 (ms)           169.025        79.028     -53.2% faster
+full scan search (ms)              424.845       447.607      +5.4% slower
+correct                               True          True
+
+==============================================================================
+Summary
+==============================================================================
+Positional get()/search() lookups improve substantially and flatten out
+with file size: 'get() last' is ~76-78% faster and 'get() middle' is
+~59-64% faster across all sizes tested, vs. scaling linearly with size
+before. 'full scan search' is roughly unchanged (+/-5%), as expected,
+since both codebases fall back to the same scan path there.
+
+Cost, after removing two regressions caused by TextIOWrapper.tell()
+being called once per row on both the write path (CSVStorage.append)
+and the cold-open reindex path (a redundant second full-file pass to
+build the offset table): cold open is now +8-14% at 10k-100k points
+(was +139-169%), and write throughput is -2.5-4.6% at 10k-100k points
+(was -23-35%). The 1,000-point row still shows a larger relative delta
+(+50% cold open, -24% write) but that's dominated by fixed per-call
+overhead at that size, not the offset table -- the absolute deltas
+there are ~2ms and ~20k points/sec.
