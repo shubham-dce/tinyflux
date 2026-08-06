@@ -22,9 +22,19 @@ from pathlib import Path
 import shutil
 from tempfile import NamedTemporaryFile
 
-from typing import Any, Iterator, List, Optional, Sequence, Union
+from typing import (
+    Any,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 import _csv
 
+from .byte_offset_table import ByteOffsetTable
 from .point import Point
 
 MemStorageItem = Point
@@ -106,6 +116,28 @@ class Storage(ABC):  # pragma: no cover
         """Perform clean up ops."""
         ...
 
+    def get_items_by_positions(
+        self, positions: Iterable[int]
+    ) -> Iterator[Tuple[int, Union[MemStorageItem, CSVStorageItem]]]:
+        """Return only the items at the given positions.
+
+        Default implementation: a single scan of the store, yielding
+        items as their position is reached. Storage subclasses capable
+        of true random access (e.g. CSVStorage, via its byte-offset
+        table) should override this to avoid scanning past every item.
+
+        Args:
+            positions: 0-indexed item positions to return.
+
+        Yields:
+            (position, item) tuples, in storage order.
+        """
+        wanted = set(positions)
+
+        for i, item in enumerate(self):
+            if i in wanted:
+                yield i, item
+
     @abstractmethod
     def read(self) -> List[Point]:
         """Read from the store.
@@ -120,6 +152,23 @@ class Storage(ABC):  # pragma: no cover
             A list of Points.
         """
         return list(self._deserialize_storage_item(i) for i in iter(self))
+
+    def iter_for_reindex(self) -> Iterator[Any]:
+        """Iterate items for building the index.
+
+        Storage subclasses that maintain auxiliary positional
+        bookkeeping (e.g. a byte-offset table) may override this to
+        populate it from this same pass, instead of a separate one.
+        """
+        return iter(self)
+
+    def reindex_positions(self) -> None:
+        """Rebuild whatever positional bookkeeping this storage keeps.
+
+        Default implementation is a no-op, for storage types with no
+        such bookkeeping (e.g. MemoryStorage).
+        """
+        return
 
     @abstractmethod
     def reset(self) -> None:
@@ -165,6 +214,48 @@ class Storage(ABC):  # pragma: no cover
             temporary: Whether or not to write to temporary storage.
         """
         ...
+
+
+class _OffsetTrackingWriter:
+    """File-like wrapper that tracks the current byte offset locally.
+
+    `TextIOWrapper.tell()` is expensive -- it has to reconcile encoder
+    and buffer state to return an exact byte position -- so calling it
+    once per row while appending a large batch is a measurable cost.
+    This wrapper is handed to csv.writer in place of the real handle so
+    each row's starting offset can be read via `tell()` cheaply, while
+    the real handle only ever has its own `tell()` called once per
+    batch (to establish the starting position).
+
+    Only valid when the handle's newline mode performs no '\\n'
+    translation on write (i.e. newline in ("", "\\n")), since otherwise
+    the bytes actually written could differ from `s.encode(...)`.
+    """
+
+    __slots__ = ("_handle", "_encoding", "_pos")
+
+    def __init__(self, handle: Any, start_pos: int) -> None:
+        """Init the wrapper.
+
+        Args:
+            handle: The real, open text-mode file handle to mirror
+                writes to.
+            start_pos: The handle's current byte position (i.e. one
+                real `handle.tell()` call), used as the starting point
+                for locally-tracked positions.
+        """
+        self._handle = handle
+        self._encoding = handle.encoding
+        self._pos = start_pos
+
+    def write(self, s: str) -> None:
+        """Write `s` to the real handle and advance the tracked position."""
+        self._handle.write(s)
+        self._pos += len(s.encode(self._encoding))
+
+    def tell(self) -> int:
+        """Return the locally-tracked byte position (no real I/O)."""
+        return self._pos
 
 
 class CSVStorage(Storage):
@@ -230,6 +321,30 @@ class CSVStorage(Storage):
         # Check if there is already data in the file.
         self._check_for_existing_data()
 
+        # For an empty file, build the (trivially empty) table eagerly
+        # so it's valid from the start -- TinyFlux skips reindex() for
+        # an initially-empty storage (see database.py __init__), which
+        # is otherwise what populates this table for existing data.
+        self._byte_offset_table = ByteOffsetTable()
+        if self._initially_empty and self._mode in ("r+", "r", "w+", "a+"):
+            self._byte_offset_table.build(
+                self._handle,
+                fast_offsets=self._fast_offsets_safe,
+                **self.kwargs,
+            )
+        self._temp_byte_offset_table: Optional[ByteOffsetTable] = None
+
+    @property
+    def _fast_offsets_safe(self) -> bool:
+        """Whether byte offsets can be tracked locally on read/write.
+
+        Only true when the handle's newline mode performs no '\\n'
+        translation (newline in ("", "\\n")), since fast offset
+        tracking relies on the string length written/read matching
+        the actual bytes on disk exactly.
+        """
+        return self._newline in ("", "\n")
+
     @property
     def can_append(self) -> bool:
         """Return whether or not appends can occur."""
@@ -277,6 +392,12 @@ class CSVStorage(Storage):
     ) -> None:
         """Append points to the CSV store.
 
+        Also extends the relevant byte-offset table with each new row's
+        starting offset, so it stays in sync with the file without
+        needing a rebuild. If the write fails partway through, that
+        table is invalidated instead, since it can no longer be
+        trusted to match what's actually on disk.
+
         Args:
             items: A list of objects.
             temporary: Whether or not to append to temporary storage.
@@ -287,25 +408,46 @@ class CSVStorage(Storage):
                 raise IOError
             else:
                 handle = self._temp_handle
+                offset_table = self._temp_byte_offset_table
         else:
             handle = self._handle
+            offset_table = self._byte_offset_table
 
-        handle.seek(0, os.SEEK_END)
+        new_offsets = []
+        try:
+            handle.seek(0, os.SEEK_END)
 
-        csv_writer = csv.writer(handle, **self.kwargs)
+            # Track each row's starting offset locally rather than
+            # calling handle.tell() per row, unless the newline mode
+            # means the tracked byte count could drift from what's
+            # actually written (see _OffsetTrackingWriter).
+            if self._fast_offsets_safe:
+                target = _OffsetTrackingWriter(handle, handle.tell())
+            else:
+                target = handle
 
-        # Iterate over the points.
-        for item in items:
-            # Write the row.
-            csv_writer.writerow(item)
+            csv_writer = csv.writer(target, **self.kwargs)
 
-        if self._flush_on_insert:
-            # Ensure the file has been written.
-            handle.flush()
-            os.fsync(handle.fileno())
+            # Iterate over the points.
+            for item in items:
+                new_offsets.append(target.tell())
+                # Write the row.
+                csv_writer.writerow(item)
 
-            # Remove data that is behind the new cursor.
-            handle.truncate()
+            if self._flush_on_insert:
+                # Ensure the file has been written.
+                handle.flush()
+                os.fsync(handle.fileno())
+
+                # Remove data that is behind the new cursor.
+                handle.truncate()
+        except Exception:
+            if offset_table is not None:
+                offset_table.invalidate()
+            raise
+
+        if offset_table is not None:
+            offset_table.extend(new_offsets)
 
         return
 
@@ -318,6 +460,42 @@ class CSVStorage(Storage):
 
         return
 
+    def get_items_by_positions(
+        self, positions: Iterable[int]
+    ) -> Iterator[Tuple[int, CSVStorageItem]]:
+        """Return only the rows at the given positions.
+
+        Uses the byte-offset table for true random-access reads when
+        it's valid; otherwise falls back to a single full scan (the
+        base class implementation).
+
+        Args:
+            positions: 0-indexed row positions to return.
+
+        Yields:
+            (position, row) tuples.
+        """
+        if self._byte_offset_table.valid:
+            yield from self._byte_offset_table.read_rows_at_positions(
+                self._handle, positions, **self.kwargs
+            )
+            return
+
+        yield from super().get_items_by_positions(positions)
+
+    def iter_for_reindex(self) -> Iterator[CSVStorageItem]:
+        """Iterate rows for index building.
+
+        Populates the byte-offset table from this same pass over the
+        file, instead of the separate full pass reindex_positions()
+        would otherwise require.
+        """
+        yield from self._byte_offset_table.build_with_passthrough(
+            self._handle,
+            fast_offsets=self._fast_offsets_safe,
+            **self.kwargs,
+        )
+
     def read(self) -> List[Point]:
         """Read all items from the storage into memory.
 
@@ -325,6 +503,20 @@ class CSVStorage(Storage):
             A list of Point objects.
         """
         return super().read()
+
+    def reindex_positions(self) -> None:
+        """Rebuild the byte-offset table with a dedicated full scan.
+
+        Prefer `iter_for_reindex()` when also building the in-memory
+        index, so the two don't each make their own full pass over the
+        file. This method exists for rebuilding the offset table on its
+        own, independent of the index.
+        """
+        self._byte_offset_table.build(
+            self._handle,
+            fast_offsets=self._fast_offsets_safe,
+            **self.kwargs,
+        )
 
     def reset(self) -> None:
         """Reset the storage instance.
@@ -352,6 +544,8 @@ class CSVStorage(Storage):
             self._temp_handle.close()
             self._temp_handle = None
 
+        self._temp_byte_offset_table = None
+
         return
 
     def _deserialize_measurement(self, row: CSVStorageItem) -> str:
@@ -370,6 +564,15 @@ class CSVStorage(Storage):
         """Initialize temporary storage."""
         self._temp_handle = NamedTemporaryFile("w+t", newline="", delete=False)
 
+        # The temp file is always freshly created (newline="" always,
+        # regardless of self._newline), so fast_offsets is always safe
+        # here. build() on this empty file just marks the table valid,
+        # ready for append() to extend as rows are written to it.
+        self._temp_byte_offset_table = ByteOffsetTable()
+        self._temp_byte_offset_table.build(
+            self._temp_handle, fast_offsets=True, **self.kwargs
+        )
+
         return
 
     def _serialize_point(
@@ -381,54 +584,89 @@ class CSVStorage(Storage):
         )
 
     def _swap_temp_with_primary(self) -> None:
-        """Swap primary data store with temporary data store."""
+        """Swap primary data store with temporary data store.
+
+        The primary's byte-offset table is replaced with the temp
+        store's own table (built up as rows were written to it via
+        append()) rather than rebuilt from the swapped-in file, since
+        it already describes exactly that data. If anything about the
+        swap fails, or the temp table was never valid, the primary
+        table is invalidated instead of left describing stale data.
+        """
         if self._temp_handle is not None:
             # Close the primary storage file object.
             self._handle.close()
 
-            # Copy auxiliary storage to primary location.
-            shutil.copy(self._temp_handle.name, self._path)
+            try:
+                # Copy auxiliary storage to primary location.
+                shutil.copy(self._temp_handle.name, self._path)
 
-            # Init a new file object with the initial handle reference.
-            self._handle = open(
-                self._path,
-                mode=self._mode,
-                encoding=self._encoding,
-                newline=self._newline,
-            )
+                # Init a new file object with the initial handle reference.
+                self._handle = open(
+                    self._path,
+                    mode=self._mode,
+                    encoding=self._encoding,
+                    newline=self._newline,
+                )
+            except Exception:
+                self._byte_offset_table.invalidate()
+                raise
+
+            if (
+                self._temp_byte_offset_table is not None
+                and self._temp_byte_offset_table.valid
+            ):
+                self._byte_offset_table = self._temp_byte_offset_table
+            else:
+                self._byte_offset_table.invalidate()
 
         return
 
     def _write(self, items: List[CSVStorageItem]) -> None:
         """Write Points to the CSV file.
 
-        Checks each point to see if the index is intact.
-
         Write overwrites all content in the CSV. For appending, see the
         'append' method.
 
+        Rebuilds the byte-offset table from the newly written content
+        (or invalidates it, if the mode doesn't support reading it
+        back). If the write itself fails partway through, the table is
+        invalidated instead, since it can no longer be trusted to match
+        what's actually on disk.
+
         Args:
             items: A list of items to write.
-            temporary: Whether or not to write to temporary storage.
         """
         handle = self._handle
-
-        # Dump the existing contents.
-        handle.seek(0)
-        handle.truncate()
-
-        if items:
-            # Write the serialized data to the file
-            w = csv.writer(handle, **self.kwargs)
-            w.writerows(items)
-
-            # Ensure the file has been written.
-            handle.flush()
-            os.fsync(handle.fileno())
-
-            # Remove data that is behind the new cursor in case the file has
-            # gotten shorter
+        try:
+            # Dump the existing contents.
+            handle.seek(0)
             handle.truncate()
+
+            if items:
+                # Write the serialized data to the file
+                w = csv.writer(handle, **self.kwargs)
+                w.writerows(items)
+
+                # Ensure the file has been written.
+                handle.flush()
+                os.fsync(handle.fileno())
+
+                # Remove data that is behind the new cursor in case the file has
+                # gotten shorter
+                handle.truncate()
+
+            if self._mode in ("r+", "r", "w+", "a+"):
+                self._byte_offset_table.build(
+                    handle,
+                    fast_offsets=self._fast_offsets_safe,
+                    **self.kwargs,
+                )
+            else:
+                self._byte_offset_table.invalidate()
+        except Exception:
+            self._byte_offset_table.invalidate()
+            raise
 
         return
 

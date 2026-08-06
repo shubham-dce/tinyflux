@@ -1,0 +1,56 @@
+{
+  "system": {
+    "python_version": "3.14.2",
+    "platform": "Linux-6.17.0-35-generic-x86_64-with-glibc2.39"
+  },
+  "results": [
+    {
+      "size": 1000,
+      "write_seconds": 0.0159,
+      "writes_per_second": 63014,
+      "cold_open_seconds": 0.0063,
+      "get_first_ms": 0.32,
+      "get_middle_ms": 0.31,
+      "get_last_ms": 0.306,
+      "scattered_search_ms": 0.879,
+      "full_scan_search_ms": 3.092,
+      "correct": true
+    },
+    {
+      "size": 10000,
+      "write_seconds": 0.0843,
+      "writes_per_second": 118600,
+      "cold_open_seconds": 0.0446,
+      "get_first_ms": 2.618,
+      "get_middle_ms": 2.539,
+      "get_last_ms": 2.511,
+      "scattered_search_ms": 7.417,
+      "full_scan_search_ms": 37.91,
+      "correct": true
+    },
+    {
+      "size": 50000,
+      "write_seconds": 0.4272,
+      "writes_per_second": 117028,
+      "cold_open_seconds": 0.2358,
+      "get_first_ms": 12.973,
+      "get_middle_ms": 13.48,
+      "get_last_ms": 13.391,
+      "scattered_search_ms": 38.834,
+      "full_scan_search_ms": 213.66,
+      "correct": true
+    },
+    {
+      "size": 100000,
+      "write_seconds": 0.8113,
+      "writes_per_second": 123256,
+      "cold_open_seconds": 0.4971,
+      "get_first_ms": 25.718,
+      "get_middle_ms": 26.631,
+      "get_last_ms": 26.048,
+      "scattered_search_ms": 79.028,
+      "full_scan_search_ms": 447.607,
+      "correct": true
+    }
+  ]
+}

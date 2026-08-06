@@ -1,0 +1,46 @@
+Byte-offset table performance benchmark
+Python 3.14.2 on Linux-6.17.0-35-generic-x86_64-with-glibc2.39
+tinyflux package: /home/dev/anshul/tinyflux/tinyflux
+Sizes: 1,000, 10,000, 50,000, 100,000
+
+--- 1,000 points ---
+  write:          63,014 points/sec
+  cold open:      6.30 ms
+  get() first:    0.320 ms
+  get() middle:   0.310 ms
+  get() last:     0.306 ms
+  scattered x3:   0.879 ms
+  full scan:      3.092 ms
+  correct:        True
+
+--- 10,000 points ---
+  write:          118,600 points/sec
+  cold open:      44.60 ms
+  get() first:    2.618 ms
+  get() middle:   2.539 ms
+  get() last:     2.511 ms
+  scattered x3:   7.417 ms
+  full scan:      37.910 ms
+  correct:        True
+
+--- 50,000 points ---
+  write:          117,028 points/sec
+  cold open:      235.80 ms
+  get() first:    12.973 ms
+  get() middle:   13.480 ms
+  get() last:     13.391 ms
+  scattered x3:   38.834 ms
+  full scan:      213.660 ms
+  correct:        True
+
+--- 100,000 points ---
+  write:          123,256 points/sec
+  cold open:      497.10 ms
+  get() first:    25.718 ms
+  get() middle:   26.631 ms
+  get() last:     26.048 ms
+  scattered x3:   79.028 ms
+  full scan:      447.607 ms
+  correct:        True
+
+Results written to /home/dev/anshul/tinyflux/performance_tests/results/after_byte_offsets.json
