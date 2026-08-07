@@ -918,9 +918,11 @@ def test_update():
         m1.update(TagQuery().noop(), tags={"a": 1})
 
     with pytest.raises(
-        ValueError, match="Field set must contain only numeric values."
+        ValueError,
+        match="Field set must contain only numeric, string, or boolean "
+        "values, or None.",
     ):
-        m1.update(TagQuery().noop(), fields={"a": "a"})
+        m1.update(TagQuery().noop(), fields={"a": [1, 2]})
 
     # Valid index, no index results.
     db.reindex()
@@ -1262,3 +1264,25 @@ def test_insert_multiple_batch_size_validation_database(
         ordered_points, measurement="test_batch", batch_size=1
     )
     assert count == 4
+
+
+def test_indexed_fields_via_measurement():
+    """Test that field indexing set on the TinyFlux constructor is used
+    transparently through the Measurement interface, both for insert
+    (populating _indexed_fields) and search.
+    """
+    db = TinyFlux(
+        storage=MemoryStorage,
+        indexed_fields=["status"],
+        field_index_cardinality_threshold=10,
+    )
+    m = db.measurement("m1")
+
+    t = datetime.now(timezone.utc)
+    m.insert(Point(time=t, fields={"status": "ok"}))
+    m.insert(Point(time=t, fields={"status": "error"}))
+
+    assert db.index._indexed_fields == {"status": {"ok": [0], "error": [1]}}
+
+    rst = m.search(FieldQuery().status == "ok")
+    assert len(rst) == 1

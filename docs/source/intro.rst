@@ -77,7 +77,7 @@ Let's break this down:
 
 **TinyFlux and TinyDB are both "schemaless".**
 
-- This means that attributes and their existence between items may differ with no exceptions being raised.  TinyDB, as a document store, supports the storage of complex types including containers like arrays/lists and objects/dictionaries.  TinyFlux, however, provides for just three types of attributes- numeric, string, and of course, datetime.
+- This means that attributes and their existence between items may differ with no exceptions being raised.  TinyDB, as a document store, supports the storage of complex types including containers like arrays/lists and objects/dictionaries.  TinyFlux, however, provides for just a handful of primitive attribute types- numeric, string, boolean, and of course, datetime.
 
 
 Got it, so should I use TinyFlux or TinyDB?

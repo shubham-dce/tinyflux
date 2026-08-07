@@ -53,6 +53,14 @@ Similar to tags, to query for fields, the field key takes the form of a query at
 
 This will query the database for all points with the field key of ``high`` exceeding the value of 50.0.
 
+Field values may be numeric, ``str``, or ``bool``.  Range comparisons (``<``, ``<=``, ``>``, ``>=``) only accept numeric values, since they aren't well-defined for strings or booleans; equality comparisons (``==``, ``!=``) accept all three:
+
+>>> db.search(Fields.status == "ok")
+
+.. note::
+
+    Non-numeric field values can optionally be hash-indexed for faster equality/regex lookups on high-traffic field keys.  See :ref:`field indexing` in :doc:`data-elements`.
+
 Some tag keys and field keys are not valid Python identifiers (for example, if the key contains whitespace), and can alternately be queried with string attributes:
 
 >>> from tinyflux import TagQuery
@@ -137,13 +145,21 @@ This applies to ``TagQuery`` and ``FieldQuery`` only.
 >>> db.search(Field.age.exists())
 
 
-**.matches(...) and .search(...) <--> Regular Expression Queries for Measurements and Tag Values**
+**.matches(...) and .search(...) <--> Regular Expression Queries for Measurements, Tag Values, and Field Values**
 
-RegEx queries that apply to ``MeasurementQuery`` and ``TagQuery`` only.
+RegEx queries that apply to ``MeasurementQuery``, ``TagQuery``, and ``FieldQuery``.  ``.matches()`` requires the whole value to match; ``.search()`` matches on a substring.
 
 >>> # Get all points with a user name containing "john", case-invariant.
 >>> Tag = TagQuery()
 >>> db.search(Tag.user_name.matches('.*john.*', flags=re.IGNORECASE))
+
+>>> # Get all points with a "status" field containing "err", e.g. "error".
+>>> Field = FieldQuery()
+>>> db.search(Field.status.search('err'))
+
+.. note::
+
+    A field value isn't guaranteed to be a string -- it may be numeric, ``bool``, or ``None``.  For ``FieldQuery``, ``.matches()``/``.search()`` evaluate to ``False`` for non-string values (and for a missing field key), rather than raising.
 
 
 Compound Queries and Query Modifiers

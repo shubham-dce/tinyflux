@@ -6,8 +6,12 @@ deserialized from Storage. SimpleQuery act upon individual Points.
 
 A Point is comprised of a timestamp, a measurement, fields, and tags.
 
-Fields contains string/numeric key-values, while tags contain
-string/string key-values.  This is enforced upon Point instantiation.
+Fields contain string keys and numeric, string, or boolean values (or
+None), while tags contain string/string key-values.  This is enforced
+upon Point instantiation. Range-based field queries (<, <=, >, >=) are
+still numeric-only -- see tinyflux.queries -- but equality-style
+comparisons (==, !=, exists(), matches(), search()) also accept string
+and boolean field values.
 
 Usage:
 
@@ -25,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
 TagSet = Dict[str, Optional[str]]
-FieldValue = Union[int, float, None]
+FieldValue = Union[int, float, str, bool, None]
 FieldSet = Dict[str, FieldValue]
 
 
@@ -68,15 +72,25 @@ def validate_fields(fields: Any) -> None:
     if not all(isinstance(i, str) for i in fields):
         raise ValueError("Field set must contain only string keys.")
 
-    # Check values.
+    # Check values. bool is checked before (int, float) since bool is a
+    # subclass of int and could be misclassified.
     for i in fields.values():
         if i is None:
             continue
 
-        if isinstance(i, bool) or not isinstance(i, (int, float)):
-            raise ValueError(
-                "Field set must contain only numeric values or None."
-            )
+        if isinstance(i, bool):
+            continue
+
+        if isinstance(i, str):
+            continue
+
+        if isinstance(i, (int, float)):
+            continue
+
+        raise ValueError(
+            "Field set must contain only numeric, string, or boolean "
+            "values, or None."
+        )
 
     return
 
@@ -96,7 +110,15 @@ class Point:
             )
     """
 
+    # Sigils used to serialize field values to/from their on-disk string
+    # form (see _serialize_field_value/_deserialize_field_value). None of
+    # these can collide with a serialized numeric value (str(float(...)))
+    # or a legacy row written before string/bool field support existed,
+    # so old on-disk data still deserializes as before.
     _none_str = "_none"
+    _bool_true_str = "_bool_True"
+    _bool_false_str = "_bool_False"
+    _str_value_prefix = "_str_"
     default_measurement_name = "_default"
     _valid_kwargs = set(["time", "measurement", "tags", "fields"])
     __slots__ = ("_time", "_measurement", "_tags", "_fields")
@@ -277,24 +299,7 @@ class Point:
             else:
                 f_key = row[i][len(self._compact_field_key_prefix) :]
 
-            f_value = row[i + 1]
-
-            # Value is an integer.
-            if f_value.isdigit() or (
-                f_value[0] == "-" and f_value[1:].isdigit()
-            ):
-                p_fields[f_key] = int(f_value)
-                i += 2
-                continue
-
-            # Value is a float.
-            try:
-                p_fields[f_key] = float(f_value)
-
-            # Value is None.
-            except Exception:
-                p_fields[f_key] = None
-
+            p_fields[f_key] = self._deserialize_field_value(row[i + 1])
             i += 2
 
         self._time = p_time
@@ -349,10 +354,7 @@ class Point:
             else self._default_field_key_prefix
         )
         fields = (
-            (
-                f"{field_key_prefix}{k}",
-                self._none_str if v is None else str(float(v)),
-            )
+            (f"{field_key_prefix}{k}", self._serialize_field_value(v))
             for k, v in self._fields.items()
         )
 
@@ -365,6 +367,59 @@ class Point:
         )
 
         return row
+
+    def _serialize_field_value(self, v: FieldValue) -> str:
+        """Serialize a single field value to its on-disk string form.
+
+        Order matters: bool before str before the numeric fallback, same
+        reasoning as validate_fields (bool is a subclass of int).
+
+        Args:
+            v: A field value (numeric, str, bool, or None).
+
+        Returns:
+            The value's on-disk string representation.
+        """
+        if v is None:
+            return self._none_str
+
+        if isinstance(v, bool):
+            return self._bool_true_str if v else self._bool_false_str
+
+        if isinstance(v, str):
+            return f"{self._str_value_prefix}{v}"
+
+        return str(float(v))
+
+    def _deserialize_field_value(self, raw: str) -> FieldValue:
+        """Deserialize a single on-disk field value string.
+
+        Sigil checks happen before the legacy int/float parse attempts.
+        Old files never contain these sigils, so legacy rows fall through
+        unchanged.
+
+        Args:
+            raw: The on-disk string representation of a field value.
+
+        Returns:
+            The deserialized field value (numeric, str, bool, or None).
+        """
+        if raw == self._bool_true_str:
+            return True
+
+        if raw == self._bool_false_str:
+            return False
+
+        if raw.startswith(self._str_value_prefix):
+            return raw[len(self._str_value_prefix) :]
+
+        if raw.isdigit() or (raw[0] == "-" and raw[1:].isdigit()):
+            return int(raw)
+
+        try:
+            return float(raw)
+        except Exception:
+            return None
 
     def _validate_kwargs(self, kwargs: Any) -> None:
         """Validate args and kwargs.

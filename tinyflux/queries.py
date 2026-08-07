@@ -31,6 +31,9 @@ from .point import Point
 
 
 Query = Union["SimpleQuery", "CompoundQuery"]
+# Range comparisons on FieldQuery stay numeric-only, even though
+# equality comparisons (==, !=) now also accept str and bool.
+_FIELD_RANGE_OPERATORS = (operator.lt, operator.le, operator.gt, operator.ge)
 
 
 class CompoundQuery:
@@ -207,6 +210,7 @@ class SimpleQuery:
         test: Callable[..., bool],
         path_resolver: Callable[..., Any],
         hashval: Any,
+        path: Tuple[Union[str, Callable[..., bool]], ...] = (),
     ) -> None:
         """Initialize an SimpleQuery.
 
@@ -218,6 +222,10 @@ class SimpleQuery:
             path_resolver: A fetcher/translator for Point metadata that the
                            query will be evaluated on.
             hashval: The hash value for the query.
+            path: The chain of attribute/callable accesses used to build
+                this query (e.g. the field key for a FieldQuery). Used by
+                Index._estimate_cost to identify which field key a
+                FieldQuery targets, without re-parsing path_resolver.
         """
         self._point_attr = point_attr
         self._operator = operator
@@ -225,6 +233,7 @@ class SimpleQuery:
         self._test = test
         self._path_resolver = path_resolver
         self._hash = hashval
+        self._path = path
 
     @property
     def point_attr(self) -> str:
@@ -460,13 +469,24 @@ class BaseQuery:
         if self._point_attr == "_tags" and rhs and not isinstance(rhs, str):
             raise TypeError("TagQuery comparison value must be string.")
 
-        # Validation for fields.
-        if (
-            self._point_attr == "_fields"
-            and rhs
-            and not isinstance(rhs, (int, float))
-        ):
-            raise TypeError("FieldQuery comparison value must be numeric.")
+        # Validation for fields. bool is checked before (int, float)
+        # since bool is a subclass of int in Python. Range comparisons
+        # (<, <=, >, >=) stay numeric-only; equality comparisons (==
+        # ,!=) additionally accept str and bool.
+        if self._point_attr == "_fields" and rhs is not None:
+            if operator in _FIELD_RANGE_OPERATORS:
+                if isinstance(rhs, bool) or not isinstance(
+                    rhs, (int, float)
+                ):
+                    raise TypeError(
+                        "FieldQuery range comparison value must be "
+                        "numeric."
+                    )
+            elif not isinstance(rhs, (int, float, str, bool)):
+                raise TypeError(
+                    "FieldQuery comparison value must be numeric, "
+                    "string, or boolean."
+                )
 
         def test(x: Any) -> bool:
             """The test function from an operator and right-hand side."""
@@ -510,6 +530,7 @@ class BaseQuery:
             test=test,
             path_resolver=path_resolver,
             hashval=hashval if self.is_hashable() else None,
+            path=self._path,
         )
 
     def __eq__(self, rhs: Any) -> SimpleQuery:  # type: ignore
@@ -793,10 +814,16 @@ class FieldQuery(BaseQuery):
     """The base query for Point fields.
 
     Generates a SimpleQuery that evaluates Point 'fields' attributes.
+    Field values may be numeric, string, or boolean (or None). Range
+    comparisons (<, <=, >, >=) only accept numeric values, since they
+    don't have a well-defined meaning for str/bool; equality-style
+    comparisons (==, !=, exists()) and the regex methods matches()/
+    search() accept str and bool values as well.
 
     Usage:
         >>> from tinyflux import FieldQuery
         >>> my_field_q = FieldQuery().my_field == 10.0
+        >>> my_status_q = FieldQuery().status == "ok"
     """
 
     def __init__(self) -> None:
@@ -821,12 +848,60 @@ class FieldQuery(BaseQuery):
         )
 
     def matches(self, regex: str, flags: int = 0) -> SimpleQuery:
-        """Raise an exception for regex query."""
-        raise RuntimeError("Regex query not supported for FieldQuery.")
+        r"""Run a regex test against a field value (whole string match).
+
+        A field value isn't guaranteed to be a string (it may also be
+        numeric, bool, or None) -- non-string values evaluate to False
+        rather than raising.
+
+        >>> FieldQuery().status.matches(r'^\\w+$')
+
+        Args:
+            regex: The regular expression to use for matching.
+            flags: Regex flags to pass to re.match.
+        """
+
+        def test(value: Any) -> bool:
+            """Test function."""
+            if not isinstance(value, str):
+                return False
+            return re.match(regex, value, flags) is not None
+
+        return self._generate_simple_query(
+            operator=test,
+            test_against_rhs=False,
+            rhs=None,
+            args=None,
+            hashval=(self._point_attr, "matches", self._path, regex),
+        )
 
     def search(self, regex: str, flags: int = 0) -> SimpleQuery:
-        """Raise an exception for regex query."""
-        raise RuntimeError("Regex query not supported for FieldQuery.")
+        r"""Run a regex test against a field value (substring match).
+
+        A field value isn't guaranteed to be a string (it may also be
+        numeric, bool, or None) -- non-string values evaluate to False
+        rather than raising.
+
+        >>> FieldQuery().status.search(r'^\\w+$')
+
+        Args:
+            regex: The regular expression to use for matching.
+            flags: Regex flags to pass to re.match.
+        """
+
+        def test(value: Any) -> bool:
+            """Test function."""
+            if not isinstance(value, str):
+                return False
+            return re.search(regex, value, flags) is not None
+
+        return self._generate_simple_query(
+            operator=test,
+            test_against_rhs=False,
+            rhs=None,
+            args=None,
+            hashval=(self._point_attr, "search", self._path, regex),
+        )
 
 
 class MeasurementQuery(BaseQuery):
