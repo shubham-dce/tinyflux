@@ -224,25 +224,35 @@ class Measurement:
         """
         return self._db.get_timestamps(self._name)
 
-    def insert(self, point: Point) -> int:
+    def insert(self, point: Point, on_duplicate: Optional[str] = None) -> int:
         """Insert a Point into a measurement.
 
         If the passed Point has a different measurement value, 'insert' will
         update the measurement value with that of this measurement.
 
+        Pass 'on_duplicate' to deduplicate against Points already in the
+        database. See 'TinyFlux.insert' for the full description of modes.
+
         Args:
             point: A Point object.
+            on_duplicate: Deduplication mode. One of None (default, always
+                append), 'skip', 'overwrite', or 'raise'.
 
         Returns:
-            1 if success.
+            The number of Points inserted or overwritten (0 or 1).
 
         Raises:
             TypeError if point is not a Point instance.
+            ValueError if on_duplicate is not a supported mode, or if it is
+                'raise' and a duplicate Point already exists.
         """
-        return self._db.insert(point, self._name)
+        return self._db.insert(point, self._name, on_duplicate=on_duplicate)
 
     def insert_multiple(
-        self, points: Iterable[Point], batch_size: int = 1000
+        self,
+        points: Iterable[Point],
+        batch_size: int = 1000,
+        on_duplicate: Optional[str] = None,
     ) -> int:
         """Insert Points into this measurement.
 
@@ -252,22 +262,30 @@ class Measurement:
         Points are processed in batches for memory efficiency when handling
         large datasets or generators. Each batch is written with one fsync.
 
+        Pass 'on_duplicate' to deduplicate against Points already in the
+        database. See 'TinyFlux.insert_multiple' for the full description
+        of modes.
+
         Args:
             points: An iterable of Point objects (can be generator/iterator).
             batch_size: Number of points per batch (default: 1,000).
             Larger batches mean fewer fsync operations but more memory usage.
+            on_duplicate: Deduplication mode. One of None (default, always
+                append), 'skip', 'overwrite', or 'raise'.
 
         Returns:
-            The count of inserted points.
+            The number of Points inserted or overwritten.
 
         Raises:
             TypeError if point is not a Point instance.
-            ValueError if batch_size is less than 1.
+            ValueError if batch_size is less than 1, if on_duplicate is not
+                a supported mode, or if it is 'raise' and a duplicate
+                Point already exists.
         """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
         return self._db.insert_multiple(
-            points, self._name, batch_size=batch_size
+            points, self._name, batch_size=batch_size, on_duplicate=on_duplicate
         )
 
     def remove(self, query: SimpleQuery) -> int:

@@ -106,6 +106,18 @@ points = [Point(...) for _ in range(1000)]
 db.insert_multiple(points, batch_size=1000)  # 10-12x faster than individual inserts
 ```
 
+### Deduplication & Upsert
+```python
+# By default, inserts always append. Pass on_duplicate to skip, overwrite,
+# or error on a point with the same time + measurement + tags.
+p = Point(time=t, tags={"city": "LA"}, fields={"aqi": 112})
+db.insert(p)
+
+db.insert(p, on_duplicate="skip")       # a retry gets ignored
+db.insert(p, on_duplicate="overwrite")  # replace the existing point's fields
+db.insert(p, on_duplicate="raise")      # or error out instead
+```
+
 ### Flexible Queries
 ```python
 from tinyflux.queries import FieldQuery, TagQuery, TimeQuery

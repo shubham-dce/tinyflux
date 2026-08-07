@@ -13,6 +13,7 @@ from typing import (
     Optional,
     Tuple,
     Union,
+    Set,
 )
 
 from .decorators import read_op, write_op, temp_storage_op, append_op
@@ -23,6 +24,8 @@ from .point import (
     FieldSet,
     Point,
     TagSet,
+    PointIdentity,
+    point_identity,
     validate_fields,
     validate_tags,
 )
@@ -34,6 +37,8 @@ from .queries import (
     Query,
 )
 from .storages import CSVStorage, Storage
+
+_ON_DUPLICATE_MODES = ("skip", "overwrite", "raise")
 
 
 class TinyFlux:
@@ -603,22 +608,47 @@ class TinyFlux:
         point: Point,
         measurement: Optional[str] = None,
         compact_key_prefixes: bool = False,
+        on_duplicate: Optional[str] = None,
     ) -> int:
         """Insert a Point into the database.
+
+        By default, the Point is appended unconditionally, even if an
+        identical Point already exists. To deduplicate against Points
+        already in the database, pass 'on_duplicate'. Two Points are
+        considered duplicates when their time, measurement, and complete
+        tag set are all equal (field values are ignored). Supported modes
+        are 'skip' (leave the existing Point as-is), 'overwrite' (replace
+        the existing Point's field values with the incoming ones), and
+        'raise' (raise a ValueError).
 
         Args:
             point: A Point object.
             measurement: An optional measurement to filter by.
             compact_key_prefixes: Use compact key prefixes in relevant storages.
+            on_duplicate: Deduplication mode. One of None (default, always
+                append), 'skip', 'overwrite', or 'raise'.
 
         Returns:
-            1 if success.
+            The number of Points inserted or overwritten (0 or 1).
 
         Raises:
             OSError if storage cannot be appended to.
             TypeError if point is not a Point instance.
+            ValueError if on_duplicate is not a supported mode, or if it is
+                'raise' and a duplicate Point already exists.
         """
-        return self._insert_helper([point], measurement, compact_key_prefixes)
+        if on_duplicate is not None and on_duplicate not in _ON_DUPLICATE_MODES:
+            raise ValueError(
+                f"'on_duplicate' must be one of {_ON_DUPLICATE_MODES} "
+                f"or None, got {on_duplicate!r}."
+            )
+
+        return self._insert_helper(
+            [point],
+            measurement,
+            compact_key_prefixes,
+            on_duplicate=on_duplicate,
+        )
 
     @append_op
     def insert_multiple(
@@ -627,11 +657,33 @@ class TinyFlux:
         measurement: Optional[str] = None,
         compact_key_prefixes: bool = False,
         batch_size: int = 1000,
+        on_duplicate: Optional[str] = None,
     ) -> int:
         """Insert Points into the database.
 
         Points are processed in batches for memory efficiency when handling
         large datasets or generators. Each batch is written with one fsync.
+
+        By default, Points are appended unconditionally. To deduplicate
+        against Points already in the database (and against duplicates
+        within 'points' itself), pass 'on_duplicate'. Two Points are
+        considered duplicates when their time, measurement, and complete
+        tag set are all equal (field values are ignored). Supported modes
+        are 'skip', 'overwrite', and 'raise'; see 'insert' for a
+        description of each. When 'on_duplicate' is set, duplicates
+        within the input are resolved as they'd be resolved against
+        existing data: for 'skip' the first occurrence wins, for
+        'overwrite' the last occurrence wins, and for 'raise' any
+        duplicate (whether against existing data or within the input)
+        raises.
+
+        Note:
+            Passing 'on_duplicate' requires readable storage, since
+            existing Points must be scanned once to check for duplicates,
+            and buffers the entire 'points' iterable in memory (needed to
+            resolve in-input duplicates and, for 'raise', to make the
+            operation atomic). The default (on_duplicate=None) streams
+            'points' in batches of 'batch_size' and never buffers it.
 
         Args:
             points: An iterable of Point objects (can be generator/iterator).
@@ -639,20 +691,34 @@ class TinyFlux:
             compact_key_prefixes: Use compact key prefixes in relevant storages.
             batch_size: Number of points per batch (default: 1,000).
             Larger batches mean fewer fsync operations but more memory usage.
+            on_duplicate: Deduplication mode. One of None (default, always
+                append), 'skip', 'overwrite', or 'raise'.
 
         Returns:
-            The count of inserted points.
+            The number of Points inserted or overwritten.
 
         Raises:
             OSError if storage cannot be appended to.
             TypeError if point is not a Point instance.
-            ValueError if batch_size is less than 1.
+            ValueError if batch_size is less than 1, if on_duplicate is not
+                a supported mode, or if it is 'raise' and a duplicate
+                Point already exists.
         """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
 
+        if on_duplicate is not None and on_duplicate not in _ON_DUPLICATE_MODES:
+            raise ValueError(
+                f"'on_duplicate' must be one of {_ON_DUPLICATE_MODES} "
+                f"or None, got {on_duplicate!r}."
+            )
+
         return self._insert_helper(
-            points, measurement, compact_key_prefixes, batch_size
+            points,
+            measurement,
+            compact_key_prefixes,
+            batch_size,
+            on_duplicate=on_duplicate,
         )
 
     def measurement(self, name: str, **kwargs: Any) -> Measurement:
@@ -1230,6 +1296,7 @@ class TinyFlux:
         measurement: Optional[str],
         compact_key_prefixes: bool = False,
         batch_size: int = 1000,
+        on_duplicate: Optional[str] = None,
     ) -> int:
         """Insert point helper.
 
@@ -1238,10 +1305,23 @@ class TinyFlux:
             measurement: Optional measurement to insert into.
             compact_key_prefixes: Use compact key prefixes in relevant storages.
             batch_size: Number of points to process per batch (default: 1,000).
+            on_duplicate: Deduplication mode (see 'insert'/'insert_multiple').
+                None preserves the original, fully-streaming append behavior.
 
         Returns:
             Count of number of updates made.
         """
+        # dedup needs to read existing data first, so it can't stream
+        # like the default path below does
+        if on_duplicate is not None:
+            return self._insert_with_dedup(
+                points,
+                measurement,
+                compact_key_prefixes,
+                batch_size,
+                on_duplicate,
+            )
+
         t = datetime.now(timezone.utc)
         total_count = 0
         points_iter = iter(points)
@@ -1319,6 +1399,294 @@ class TinyFlux:
             self._index.invalidate()
 
         return total_count
+
+    def _normalize_point(
+        self, point: Any, measurement: Optional[str], default_time: datetime
+    ) -> Point:
+        """Validate and normalize a single Point before insertion.
+
+        Args:
+            point: The object to normalize; must be a Point.
+            measurement: Optional measurement name to force onto the Point.
+            default_time: Time to use if the Point has no time set.
+
+        Returns:
+            The normalized Point (mutated in place and returned).
+
+        Raises:
+            TypeError: If point is not a Point instance.
+        """
+        if not isinstance(point, Point):
+            raise TypeError("Data must be a Point instance.")
+
+        if measurement and point.measurement != measurement:
+            point.measurement = measurement
+
+        if point.time:
+            point.time = point.time.astimezone(timezone.utc)
+        else:
+            point.time = default_time
+
+        return point
+
+    def _append_points(
+        self,
+        points: List[Point],
+        compact_key_prefixes: bool,
+        batch_size: int,
+    ) -> int:
+        """Append already-normalized Points to storage, unconditionally.
+
+        Same batching/index logic as the default insert path above, just
+        working off an in-memory list instead of streaming an iterator.
+        Used by 'skip'/'raise', and by 'overwrite' when there's nothing
+        to replace.
+
+        Args:
+            points: Already-normalized Points to append, in order.
+            compact_key_prefixes: Use compact key prefixes in relevant storages.
+            batch_size: Number of points to write per storage append.
+
+        Returns:
+            The number of Points appended.
+        """
+        if not points:
+            return 0
+
+        total_count = 0
+        index_is_valid = self._auto_index and self._index.valid
+        last_timestamp = (
+            self._index.latest_time
+            if index_is_valid and not self._index.empty
+            else None
+        )
+
+        for start in range(0, len(points), batch_size):
+            batch_points = points[start : start + batch_size]
+            serialized_batch = []
+
+            for point in batch_points:
+                assert point.time is not None  # normalized already
+
+                if index_is_valid:
+                    if (
+                        last_timestamp is not None
+                        and point.time < last_timestamp
+                    ):
+                        index_is_valid = False
+                        last_timestamp = None
+                        self._index.invalidate()
+                    else:
+                        last_timestamp = point.time
+
+                serialized_batch.append(
+                    self._storage._serialize_point(
+                        point, compact_key_prefixes=compact_key_prefixes
+                    )
+                )
+                total_count += 1
+
+            self._storage.append(serialized_batch)
+
+            if index_is_valid:
+                self._index.insert(batch_points)
+
+        if total_count and not self._auto_index and self._index.valid:
+            self._index.invalidate()
+
+        return total_count
+
+    def _insert_with_dedup(
+        self,
+        points: Iterable[Any],
+        measurement: Optional[str],
+        compact_key_prefixes: bool,
+        batch_size: int,
+        on_duplicate: str,
+    ) -> int:
+        """Insert Points, deduplicating against existing and incoming Points.
+
+        Two Points are duplicates when their time, measurement, and complete
+        tag set are equal (see 'point_identity' in point.py). 'on_duplicate'
+        picks what happens when one's found.
+
+        The whole input gets buffered so duplicates within it can be
+        resolved, and, for 'raise', so the operation is atomic. Existing
+        data is scanned once up front to see what identities are already
+        there, neither the index nor CSV storage let us look a Point up
+        by identity directly, so this works the same whether or not the
+        index happens to be valid.
+
+        Args:
+            points: Points to insert (can be iterator/generator).
+            measurement: Optional measurement to insert into.
+            compact_key_prefixes: Use compact key prefixes in relevant storages.
+            batch_size: Number of points to write per storage append.
+            on_duplicate: One of 'skip', 'overwrite', 'raise'.
+
+        Returns:
+            The number of Points inserted or overwritten.
+
+        Raises:
+            TypeError: If any input item is not a Point.
+            ValueError: If on_duplicate is 'raise' and a duplicate is found.
+        """
+        # Dedup has to read existing data to know what's already there.
+        assert self._storage.can_read
+
+        t = datetime.now(timezone.utc)
+
+        incoming: List[Point] = [
+            self._normalize_point(p, measurement, t) for p in points
+        ]
+
+        if not incoming:
+            return 0
+
+        existing_identities: Set[PointIdentity] = {
+            point_identity(self._storage._deserialize_storage_item(item))
+            for item in self._storage
+        }
+
+        if on_duplicate == "overwrite":
+            return self._insert_dedup_overwrite(
+                incoming, existing_identities, compact_key_prefixes, batch_size
+            )
+
+        return self._insert_dedup_skip_or_raise(
+            incoming,
+            existing_identities,
+            compact_key_prefixes,
+            batch_size,
+            raise_on_duplicate=(on_duplicate == "raise"),
+        )
+
+    def _insert_dedup_skip_or_raise(
+        self,
+        incoming: List[Point],
+        existing_identities: Set[PointIdentity],
+        compact_key_prefixes: bool,
+        batch_size: int,
+        raise_on_duplicate: bool,
+    ) -> int:
+        """Append incoming Points that aren't duplicates.
+
+        With raise_on_duplicate=False (skip mode), duplicates are dropped -
+        first occurrence within the input wins. With raise_on_duplicate=True,
+        the whole input is checked up front and a ValueError is raised on
+        the first duplicate found, so nothing gets written.
+        """
+        seen: Set[PointIdentity] = set()
+        survivors: List[Point] = []
+
+        for point in incoming:
+            identity = point_identity(point)
+
+            if identity in existing_identities or identity in seen:
+                if raise_on_duplicate:
+                    raise ValueError(
+                        "Duplicate point: a point with the same time, "
+                        "measurement, and tags already exists "
+                        f"(time={point.time}, "
+                        f"measurement={point.measurement}, "
+                        f"tags={point.tags})."
+                    )
+                continue
+
+            seen.add(identity)
+            survivors.append(point)
+
+        return self._append_points(survivors, compact_key_prefixes, batch_size)
+
+    def _insert_dedup_overwrite(
+        self,
+        incoming: List[Point],
+        existing_identities: Set[PointIdentity],
+        compact_key_prefixes: bool,
+        batch_size: int,
+    ) -> int:
+        """Insert incoming Points, overwriting existing duplicates in place.
+
+        Last occurrence wins for identities repeated within the input.
+        Pre-existing duplicate rows for the same identity are collapsed
+        into one. Falls back to a plain append when nothing conflicts;
+        otherwise rewrites storage via the temp-storage swap, same as
+        update()/remove(), and rebuilds the index.
+        """
+        # Resolve duplicates within the input: last write wins, preserving
+        # the order in which each identity first appeared.
+        resolved: Dict[PointIdentity, Point] = {}
+        order: List[PointIdentity] = []
+
+        for point in incoming:
+            identity = point_identity(point)
+
+            if identity not in resolved:
+                order.append(identity)
+
+            resolved[identity] = point
+
+        conflicting = existing_identities.intersection(order)
+
+        # Fast path: nothing to replace, so this is a plain append.
+        if not conflicting:
+            return self._append_points(
+                [resolved[i] for i in order], compact_key_prefixes, batch_size
+            )
+
+        # Rewriting existing rows requires write access.
+        assert self._storage.can_write
+
+        written: Set[PointIdentity] = set()
+
+        self._storage._init_temp_storage()
+
+        try:
+            for item in self._storage:
+                identity = point_identity(
+                    self._storage._deserialize_storage_item(item)
+                )
+
+                if identity in conflicting:
+                    # Collapse duplicates: only write the first occurrence.
+                    if identity in written:
+                        continue
+
+                    written.add(identity)
+                    self._storage.append(
+                        [
+                            self._storage._serialize_point(
+                                resolved[identity],
+                                compact_key_prefixes=compact_key_prefixes,
+                            )
+                        ],
+                        temporary=True,
+                    )
+                else:
+                    self._storage.append([item], temporary=True)
+
+            new_points = [
+                self._storage._serialize_point(
+                    resolved[i], compact_key_prefixes=compact_key_prefixes
+                )
+                for i in order
+                if i not in existing_identities
+            ]
+
+            if new_points:
+                self._storage.append(new_points, temporary=True)
+
+            self._storage._swap_temp_with_primary()
+        finally:
+            self._storage._cleanup_temp_storage()
+
+        # Rebuild the index after rewriting storage.
+        self._index.invalidate()
+
+        if self._auto_index:
+            self.reindex()
+
+        return len(order)
 
     def _remove_helper(
         self, query: Query, measurement: Optional[str] = None
