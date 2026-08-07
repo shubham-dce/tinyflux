@@ -945,9 +945,11 @@ def test_update():
         db.update(TagQuery().noop(), tags={"a": 1})
 
     with pytest.raises(
-        ValueError, match="Field set must contain only numeric values."
+        ValueError,
+        match="Field set must contain only numeric, string, or boolean "
+        "values, or None.",
     ):
-        db.update(TagQuery().noop(), fields={"a": "a"})
+        db.update(TagQuery().noop(), fields={"a": [1, 2]})
 
     # Missing updates.
     with pytest.raises(ValueError):
@@ -1624,3 +1626,115 @@ def test_all_get_methods_parity_storage_vs_index():
     assert sorted(
         db_test.get_tag_values(["device"], "measurement2")["device"]
     ) == ["C", "D"]
+
+
+def test_init_with_indexed_fields():
+    """Test the TinyFlux constructor's indexed_fields/threshold plumbing.
+
+    Field indexing defaults to off, both args are required together
+    (mirrors Index's own validation, since TinyFlux just forwards them),
+    and valid config lands on the underlying Index unchanged.
+    """
+    db = TinyFlux(storage=MemoryStorage)
+    assert db.index._indexed_field_keys == frozenset()
+    assert db.index._field_index_cardinality_threshold is None
+
+    with pytest.raises(
+        ValueError,
+        match="field_index_cardinality_threshold must be provided",
+    ):
+        TinyFlux(storage=MemoryStorage, indexed_fields=["status"])
+
+    with pytest.raises(ValueError, match="indexed_fields must be provided"):
+        TinyFlux(
+            storage=MemoryStorage, field_index_cardinality_threshold=10
+        )
+
+    db = TinyFlux(
+        storage=MemoryStorage,
+        indexed_fields=["status"],
+        field_index_cardinality_threshold=10,
+    )
+    assert db.index._indexed_field_keys == frozenset({"status"})
+    assert db.index._field_index_cardinality_threshold == 10
+
+
+def test_indexed_fields_end_to_end():
+    """Test field indexing through the full TinyFlux lifecycle.
+
+    Covers insert (values land in the hash-indexed bucket structure),
+    equality and regex search, update (index stays consistent after a
+    field value changes), and remove (index entries are dropped along
+    with their points) -- all through the public TinyFlux API rather
+    than the Index directly.
+    """
+    db = TinyFlux(
+        storage=MemoryStorage,
+        indexed_fields=["status"],
+        field_index_cardinality_threshold=10,
+    )
+
+    t = datetime.now(timezone.utc)
+    db.insert(Point(time=t, fields={"status": "ok"}))
+    db.insert(Point(time=t, fields={"status": "error"}))
+    db.insert(Point(time=t, fields={"status": "ok", "temp": 70.0}))
+
+    assert db.index.valid
+    assert db.index._indexed_fields == {
+        "status": {"ok": [0, 2], "error": [1]}
+    }
+
+    # Equality.
+    rst = db.search(FieldQuery().status == "ok")
+    assert len(rst) == 2
+
+    # Regex (matches() anchors at the start: "ok" matches, "error"
+    # doesn't).
+    rst = db.search(FieldQuery().status.matches(r"o.+"))
+    assert len(rst) == 2
+
+    # Update: change the point with a "temp" field to "pending".
+    db.update(FieldQuery().temp.exists(), fields={"status": "pending"})
+    assert db.search(FieldQuery().status == "pending")
+
+    # Remove.
+    removed = db.remove(FieldQuery().status == "error")
+    assert removed == 1
+    assert not db.search(FieldQuery().status == "error")
+
+
+def test_set_indexed_fields():
+    """Test that set_indexed_fields reconfigures field indexing on an
+    already-open, already-populated database.
+
+    The new configuration only takes effect after a rebuild: setting it
+    invalidates the current index immediately, and (with auto_index
+    enabled, the default) the next read operation transparently
+    reindexes from storage under the new configuration.
+    """
+    db = TinyFlux(storage=MemoryStorage)
+    db.insert(Point(fields={"status" : "ok"}))
+    db.insert(Point(fields={"status" : "error"}))
+
+    # Before configuring: no bucketed index.
+    assert db.index._indexed_field_keys == frozenset()
+
+    # Both args required together, same as the constructor.
+    with pytest.raises(
+        ValueError,
+        match="field_index_cardinality_threshold must be provided",
+    ):
+        db.set_indexed_fields(indexed_fields=["status"])
+
+    db.set_indexed_fields(
+        indexed_fields=["status"], field_index_cardinality_threshold=10
+    )
+
+    # Reconfiguring invalidates the index -- it isn't rebuilt yet.
+    assert not db.index.valid
+
+    # The next read operation triggers a rebuild, respecting the new
+    # configuration.
+    assert len(db.all()) == 2
+    assert db.index.valid
+    assert db.index._indexed_fields == {"status": {"ok": [0], "error": [1]}}

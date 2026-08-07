@@ -12,6 +12,7 @@ Data elements and terms in TinyFlux mostly mirror those of InfluxDB.  The follow
 * :ref:`field set`
 * :ref:`field key`
 * :ref:`field value`
+* :ref:`field indexing`
 
 
 Point
@@ -128,7 +129,7 @@ In the following, the tag value is ``Los Angeles``.
 Field Set
 ^^^^^^^^^
 
-A field set (or "fields") is the collection of :ref:`field keys<field key>` and :ref:`field values<field value>` belonging to a :ref:`point`.  TinyFlux is schemaless, so any Point can contain zero, one, or more field keys and associated field values.  Field keys are strings while field values are numeric (in Python, ``float`` or ``int``). Field keys and their values **do not** map to Points in a TinyFlux index as it is assumed that the number of their distinct values is too numerous.  On disk, field sets occupy side-by-side columns- one for the field key and one for the field value.
+A field set (or "fields") is the collection of :ref:`field keys<field key>` and :ref:`field values<field value>` belonging to a :ref:`point`.  TinyFlux is schemaless, so any Point can contain zero, one, or more field keys and associated field values.  Field keys are strings while field values are numeric (in Python, ``float`` or ``int``), string, or boolean.  By default, field keys and their values **do not** map to Points in a TinyFlux index, as it is assumed that the number of their distinct values is too numerous -- unlike tags, which are always indexed.  Optionally, non-numeric (``str``/``bool``) field values can be hash-indexed on a per-key, opt-in basis; see :ref:`field indexing` below.  On disk, field sets occupy side-by-side columns- one for the field key and one for the field value.
 
 In Python:
 
@@ -159,11 +160,38 @@ In the following, the field key is ``num_restaurants``.
 Field Value
 ^^^^^^^^^^^
 
-A field value is the associated value for a :ref:`field key` in a :ref:`field set`.  On disk, it occupies the column next to that of the its field key.
+A field value is the associated value for a :ref:`field key` in a :ref:`field set`.  On disk, it occupies the column next to that of the its field key.  A field value can be numeric (``int``/``float``), ``str``, ``bool``, or ``None``.
 
 In the following, the field value is ``12``.
 
 >>> fields = {"num_restaurants": 12}
+
+A string or boolean field value:
+
+>>> fields = {"status": "ok", "is_active": True}
+
+
+Field Indexing
+^^^^^^^^^^^^^^
+
+By default, all :ref:`field values<field value>` are scanned (not indexed) at query time, since they are typically numeric and range queries (``<``, ``<=``, ``>``, ``>=``) don't benefit from a hash index.  For deployments with non-numeric field values that are queried frequently -- e.g. a ``status`` field with a handful of possible string values -- TinyFlux supports opt-in, per-key indexing of those values, similar to how :ref:`tag set` values are always indexed.
+
+Field indexing is:
+
+* **Opt-in.**  It only applies to field keys explicitly named at construction time.  A default ``TinyFlux()`` instance behaves exactly as before.
+* **Type-conditional.**  Only non-numeric (``str``/``bool``) values for a whitelisted key are indexed.  Numeric values for that same key are always scanned, since indexing does not help range queries.
+* **Adaptive.**  Each indexed key tracks its own cardinality (distinct-value count).  Once a key's cardinality exceeds a configured threshold, it is permanently demoted back to scanned storage for the current index's lifetime, since a hash index provides little benefit for high-cardinality (e.g. near-unique or free-text) values.
+
+Enable it via the ``indexed_fields`` and ``field_index_cardinality_threshold`` constructor arguments (both must be provided together), or reconfigure an open database with ``db.set_indexed_fields(...)``:
+
+>>> from tinyflux import TinyFlux
+>>> db = TinyFlux(
+...     "data.csv",
+...     indexed_fields=["status"],
+...     field_index_cardinality_threshold=10,
+... )
+
+Indexed fields are used transparently by :doc:`querying-data` -- ``==``, ``!=``, ``exists()``, ``matches()``, and ``search()`` all consult the index when available, with no change to query syntax.
 
 
 .. _datetime: https://docs.python.org/3/library/datetime.html

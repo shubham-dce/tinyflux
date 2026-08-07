@@ -221,6 +221,35 @@ def test_ne():
     assert not time_q(Point(time=time_now))
     assert hash(time_q)
 
+def test_field_query_str_and_bool_equality():
+    """Test that FieldQuery == and != work for str and bool values."""
+    # String field values.
+    q = FieldQuery().status == "ok"
+    assert q(Point(fields={"status": "ok"}))
+    assert not q(Point(fields={"status": "error"}))
+    assert not q(Point())
+    assert hash(q)
+
+    q = FieldQuery().status != "ok"
+    assert q(Point(fields={"status": "error"}))
+    assert not q(Point(fields={"status": "ok"}))
+    assert hash(q)
+
+    # Boolean field values.
+    q = FieldQuery().flag == True  # noqa: E712
+    assert q(Point(fields={"flag": True}))
+    assert not q(Point(fields={"flag": False}))
+    assert hash(q)
+
+    q = FieldQuery().flag == False  # noqa: E712
+    assert q(Point(fields={"flag": False}))
+    assert not q(Point(fields={"flag": True}))
+    assert hash(q)
+
+    q = FieldQuery().flag != True  # noqa: E712
+    assert q(Point(fields={"flag": False}))
+    assert not q(Point(fields={"flag": True}))
+    assert hash(q)
 
 def test_lt():
     """Test simple less than comparison."""
@@ -510,22 +539,48 @@ def test_regex():
     with pytest.raises(
         RuntimeError, match="Regex query not supported for FieldQuery."
     ):
-        FieldQuery().val.matches(r"")(Point())
-
-    with pytest.raises(
-        RuntimeError, match="Regex query not supported for FieldQuery."
-    ):
         TimeQuery().matches(r"")(Point())
 
-    with pytest.raises(
-        RuntimeError, match="Regex query not supported for FieldQuery."
-    ):
-        FieldQuery().val.search(r"")(Point())
 
     with pytest.raises(
         RuntimeError, match="Regex query not supported for FieldQuery."
     ):
         TimeQuery().search(r"")(Point())
+
+def test_field_query_regex():
+    """Test that FieldQuery.matches()/.search() now support regex tests.
+
+    Previously both raised RuntimeError unconditionally for FieldQuery
+    (see test_regex above, which still checks this for TimeQuery). Now
+    that fields can hold string values, matches()/search() run a real
+    regex test, but non-string field values (numeric, bool, None) or a
+    missing field key evaluate to False rather than raising, since a
+    field isn't guaranteed to be a string.
+    """
+    q = FieldQuery().val.matches(r"\d{2}\.")
+    assert q(Point(fields={"val": "42."}))
+    assert not q(Point(fields={"val": "44"}))
+    assert not q(Point(fields={"val": "ab."}))
+    assert hash(q)
+
+    q = FieldQuery().val.search(r"\d+")
+    assert q(Point(fields={"val": "ab3"}))
+    assert not q(Point(fields={"val": "abc"}))
+    assert hash(q)
+
+    matches_q = FieldQuery().val.matches(r".*")
+    search_q = FieldQuery().val.search(r".*")
+
+    # Non-string field values evaluate to False, not a raise.
+    for non_string_value in (42.0, 3, True, False, None):
+        p = Point(fields={"val": non_string_value})
+        assert not matches_q(p)
+        assert not search_q(p)
+
+    # A missing field key evaluates to False, not a raise.
+    assert not matches_q(Point())
+    assert not search_q(Point())
+
 
 
 def test_custom_function():
@@ -872,4 +927,10 @@ def test_bad_queries():
 
     # Test a non-numeric right hand side.
     with pytest.raises(TypeError):
-        FieldQuery().a == "a"
+        FieldQuery().a == [1, 2]
+
+    with pytest.raises(TypeError):
+        FieldQuery().a < "a"
+
+    with pytest.raises(TypeError):
+        FieldQuery().a < True

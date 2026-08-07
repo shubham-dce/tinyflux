@@ -1,6 +1,19 @@
 Changelog
 =========
 
+Unreleased
+^^^^^^^^^^
+
+**✨ New Feature: String and Boolean Field Values, with Opt-In Field Indexing**
+
+* Field values may now be ``str`` or ``bool`` (in addition to ``int``/``float``/``None``). Range comparisons (``<``, ``<=``, ``>``, ``>=``) remain numeric-only; equality comparisons (``==``, ``!=``, ``exists()``) accept all supported types.
+* ``FieldQuery().matches()``/``.search()`` now run real regex tests against string field values (previously unsupported for fields), evaluating to ``False`` for non-string values instead of raising.
+* Added opt-in, type-conditional, adaptive field indexing: pass ``indexed_fields`` and ``field_index_cardinality_threshold`` to ``TinyFlux()`` (or call ``db.set_indexed_fields(...)`` on an open database) to hash-index non-numeric values for selected field keys, similar to how tags are indexed. A field key is automatically demoted back to scanned storage once its distinct-value count exceeds the configured threshold. Disabled by default; existing usage is unaffected.
+* Added a selectivity-based cost estimator for compound (``&``) queries, so the cheaper branch (by estimated result size) runs first and restricts the pricier branch's search space.
+* On-disk CSV format gains new sigils for string/boolean field values; existing numeric/``None`` rows continue to deserialize unchanged.
+
+See :ref:`field indexing` in :doc:`data-elements` and :doc:`querying-data` for details.
+
 v1.2.0 - January 26, 2026
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 

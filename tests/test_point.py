@@ -91,7 +91,7 @@ def test_args_and_kwargs_invalid(args, kwargs, exception_type):
 
 
 @pytest.mark.parametrize(
-    "validate_func,invalid_values,valid_values",
+    "validate_func, invalid_values, valid_values",
     [
         (
             validate_tags,
@@ -100,8 +100,15 @@ def test_args_and_kwargs_invalid(args, kwargs, exception_type):
         ),
         (
             validate_fields,
-            [3, {1: "A"}, {"a": "A"}],
-            [{"a": 1}, {"temp": 70.5}, {"count": 10, "avg": 25.3}],
+            [3, {1: "A"}, {"a": [1, 2]}],
+            [
+                {"a": 1},
+                {"temp": 70.5},
+                {"count": 10, "avg": 25.3},
+                {"a": "A"},
+                {"flag": True},
+                {"flag": False},
+            ],
         ),
     ],
 )
@@ -199,8 +206,8 @@ def invalid_field_values(test_times):
         {test_time: "all good"},
         {tuple((1, 2)): "ok"},
         {"key": {"a": "b"}},
-        {"a": True},  # Invalid for fields (should be numeric/None)
-        # Note: {"a": 123} is valid for fields, so not included
+        {"a": [1, 2]},  # Invalid for fields (lists are not allowed)
+        # Note: {"a": 123} , {"a" : "A"}, {"a": True} are now all valid.
     ]
 
 
@@ -266,6 +273,11 @@ def test_fields(test_times, invalid_field_values):
         {"key2": 3},
         {"key3": 33333.3},
         {"key4": 33333.3, "key5": 3},
+        {"key6": "a string value"},
+        {"key7": True},
+        {"key8": False},
+        {"key9": "123"},  # numeral-looking string, still a string
+        {"key10": "70.0", "key11": 70.0, "key12": True},  # mixed types
     ]
 
     points = [
@@ -279,6 +291,10 @@ def test_fields(test_times, invalid_field_values):
 
     for point, fields in zip(points, valid_values):
         assert point.fields == fields
+        for key, value in fields.items():
+            assert type(point.fields[key]) is type(
+                value
+            )  # confirm bool/str/numeric are stored as their exact given type
 
 
 def test_points_are_equal(test_times):
@@ -533,3 +549,86 @@ def test_compact_keys(point_data, prefix_attr, key_indices, expected_values):
     # Check that values match expected
     for key, expected_value in expected_values.items():
         assert getattr(new_p_compact, data_attr)[key] == expected_value
+
+
+@pytest.mark.parametrize(
+    "field_value",
+    [
+        "a plain string",
+        "",
+        "123",  # numeral-looking string
+        "70.5",  # float-looking string
+        "-5",  # negative-int-looking string
+        "_none",  # collides with the None sigil
+        "_bool_True",  # collides with the True sigil
+        "_bool_False",  # collides with the False sigil
+        "_str_already prefixed",  # collides with the str sigil itself
+        True,
+        False,
+    ],
+)
+def test_serialize_deserialize_string_and_bool_fields(test_times, field_value):
+    """Test string/bool field values round-trip exactly through serialization.
+
+    Includes values that collide with the on-disk sigils
+    (_none/_bool_True/_bool_False/_str_) to confirm the sigils are only
+    matched as a full-string prefix/equality check on read, not
+    ambiguous with a legitimate string value that happens to look like
+    one.
+    """
+    p = Point(time=test_times["now"], fields={"val": field_value})
+
+    row = p._serialize_to_list()
+    rebuilt = Point()._deserialize_from_list(row)
+
+    assert rebuilt.fields["val"] == field_value
+    assert type(rebuilt.fields["val"]) is type(field_value)
+
+
+def test_deserialize_legacy_numeric_rows_unchanged():
+    """Test that pre-existing on-disk rows (written before string/bool
+    field support existed) still deserialize correctly.
+
+    Legacy rows never contain the new sigils, so int/float/None parsing
+    must still be attempted as a fallback -- this guards against a
+    storage-format regression for existing TinyFlux files.
+    """
+    row = (
+        "2024-01-01T00:00:00",
+        "_default",
+        "_field_count",
+        "42",
+        "_field_avg",
+        "3.14",
+        "_field_missing",
+        "garbage_that_is_not_a_number",
+    )
+
+    p = Point()._deserialize_from_list(row)
+
+    assert p.fields["count"] == 42
+    assert isinstance(p.fields["count"], int)
+    assert p.fields["avg"] == 3.14
+    assert p.fields["missing"] is None
+
+
+def test_mixed_type_field_set_round_trip(test_times):
+    """Test a field set with numeric, string, bool, and None values
+    together all round-trip with their original types preserved.
+    """
+    fields = {
+        "temp": 70.5,
+        "count": 3,
+        "status": "ok",
+        "alert": True,
+        "note": None,
+    }
+
+    p = Point(time=test_times["now"], fields=fields)
+
+    row = p._serialize_to_list()
+    rebuilt = Point()._deserialize_from_list(row)
+
+    assert rebuilt.fields == fields
+    assert type(rebuilt.fields["status"]) is str
+    assert type(rebuilt.fields["alert"]) is bool

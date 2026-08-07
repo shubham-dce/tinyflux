@@ -17,7 +17,7 @@ This term "Point" comes from InfluxDB. A well-formed Point consists of four attr
 - ``measurement``: Known as a "table" in relational databases, its value type is ``str``.
 - ``time``: The timestamp of the observation, its value is a Python ``datetime`` object that should be "timezone aware".
 - ``tags``: Text attributes of the observation as a Python ``dict`` of ``str|str`` key value pairs.
-- ``fields``: Numeric attributes of the observation as a Python ``dict`` of ``str|int`` or ``str|float`` key value pairs.
+- ``fields``: Attributes of the observation as a Python ``dict`` with ``str`` keys and ``int``, ``float``, ``str``, or ``bool`` values.
 
 None of the four attributes is required during initialization; an empty Point can be initialized like the following:
 
@@ -33,7 +33,7 @@ Notice that the ``time`` attribute is ``None``, and the ``measurement`` attribut
 
 A default ``measurement`` is assigned to Points that are initialized without one.
 
-Tags are string/string key value pairs.  The reason for having separate attributes for  ``tags`` and ``fields`` in TinyFlux (and in InfluxDB) is twofold: It enforces consistency of types and data on the user's side, and it allows the database to efficiently index on tags, which are attributes with low cardinality (compared to fields, which tend to have much higher variation across values).
+Tags are string/string key value pairs.  The reason for having separate attributes for  ``tags`` and ``fields`` in TinyFlux (and in InfluxDB) is twofold: It enforces consistency of types and data on the user's side, and it allows the database to efficiently index on tags, which are attributes with low cardinality (compared to fields, which tend to have much higher variation across values).  For field keys that are the exception to this -- low-cardinality, non-numeric values -- TinyFlux supports optional field indexing; see :ref:`field indexing` in :doc:`data-elements`.
 
 .. note::
 

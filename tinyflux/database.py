@@ -81,7 +81,14 @@ class TinyFlux:
     _measurements: Dict[str, Measurement]
     _open: bool
 
-    def __init__(self: Any, *args: Any, auto_index: bool = True, **kwargs: Any):
+    def __init__(
+        self: Any,
+        *args: Any,
+        auto_index: bool = True,
+        indexed_fields: Optional[Iterable[str]] = None,
+        field_index_cardinality_threshold: Optional[int] = None,
+        **kwargs: Any,
+    ):
         """Initialize a new instance of TinyFlux.
 
         If 'auto_index' is set to True, an index will be built in-memory for
@@ -91,9 +98,26 @@ class TinyFlux:
         into TinyFlux immediately after initializing the DB, set
         'auto-index' to False.
 
+        Field indexing is an independent, opt-in feature that leaves
+        default TinyFlux usage unaffected -- omit both
+        ``indexed_fields`` and ``field_index_cardinality_threshold`` (the
+        default) and every field is scanned exactly as before. Pass both
+        together to hash-index the non-numeric (str/bool) values of the
+        named field keys; see tinyflux.index.Index for the full design.
+        Use ``set_indexed_fields`` to change this configuration on an
+        already-open database.
+
         Args:
             auto_index: Re-indexing of data will be performed automatically.
             storage: Class of Storage instance.
+            indexed_fields: Field keys whose non-numeric (str/bool)
+                values should be hash-indexed instead of scanned. Must
+                be provided together with
+                ``field_index_cardinality_threshold``.
+            field_index_cardinality_threshold: Maximum number of
+                distinct values an indexed field key may accumulate
+                before it's demoted back to scanned storage. Must be
+                provided together with ``indexed_fields``.
         """
         self._auto_index = auto_index
 
@@ -104,7 +128,11 @@ class TinyFlux:
         # Init index.
         if not isinstance(self._auto_index, bool):
             raise TypeError("'auto_index' must be True/False.")
-        self._index = Index(valid=self._storage._initially_empty)
+        self._index = Index(
+            valid=self._storage._initially_empty,
+            indexed_fields=indexed_fields,
+            field_index_cardinality_threshold=field_index_cardinality_threshold,
+        )
 
         # Init references to measurements.
         self._measurements = {}
@@ -700,6 +728,45 @@ class TinyFlux:
         # Build the index.
         self._index.build(
             self._storage._deserialize_storage_item(i) for i in self._storage
+        )
+
+        return
+
+    def set_indexed_fields(
+            self,
+            indexed_fields: Optional[Iterable[str]] = None,
+            field_index_cardinality_threshold: Optional[int] = None,
+    ) -> None:
+        """Change the field-indexing configuration on an open database.
+
+        Replaces the in-memory Index with a fresh, empty one configured
+        with the new ``indexed_fields``/``field_index_cardinality_threshold``,
+        and marks it invalid. If ``auto_index`` is enabled (the default),
+        the next read operation transparently rebuilds it from storage
+        under the new configuration via ``reindex``; with ``auto_index``
+        disabled, call ``reindex`` explicitly. Pass no arguments to
+        disable field indexing entirely.
+
+        Args:
+            indexed_fields: Field keys whose non-numeric (str/bool)
+                values should be hash-indexed instead of scanned. Must
+                be provided together with
+                ``field_index_cardinality_threshold``.
+            field_index_cardinality_threshold: Maximum number of
+                distinct values an indexed field key may accumulate
+                before it's demoted back to scanned storage. Must be
+                provided together with ``indexed_fields``.
+
+        Raises:
+            ValueError: If exactly one of ``indexed_fields`` and
+                ``field_index_cardinality_threshold`` is provided, or if
+                ``field_index_cardinality_threshold`` is not a positive
+                integer.
+        """
+        self._index = Index(
+            valid=False,
+            indexed_fields=indexed_fields,
+            field_index_cardinality_threshold=field_index_cardinality_threshold
         )
 
         return

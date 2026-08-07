@@ -7,11 +7,34 @@ Index instance is not a part of the TinyFlux interface.
 
 An IndexResult returns the indices of relevant TinyFlux queries for further
 handling, usually as an input to a storage retrieval.
+
+Field indexing (opt-in, type-conditional, adaptive):
+
+Numeric field values are always range-queried by scanning ``_fields``, since
+a hash index doesn't help range comparisons (<, <=, >, >=). Non-numeric
+field values (str and bool) can instead be hashed by value into
+``_indexed_fields``, since they're only ever compared with equality-style
+operators (==, !=, exists(), matches(), search()).
+
+This indexing is off by default and only applies to field keys the caller
+explicitly whitelists via ``indexed_fields`` at construction time (mirroring
+how tags are always indexed, but opt-in and restricted to non-numeric
+values). A field key is "adaptive": once the number of distinct values
+observed for it exceeds ``field_index_cardinality_threshold``, the index
+assumes the field has low selectivity (e.g. free-text or near-unique
+values, where a hash index does little better than a scan) and permanently
+demotes it back to the scanned ``_fields`` structure for the lifetime of
+this Index instance (see ``_demote_field_key``).
+
+Compound (AND/OR) queries additionally use ``_estimate_cost`` to run the
+cheaper branch of an AND first and restrict the other branch's search to
+that branch's matches, so a selective indexed/bisected clause can prune the
+search space before a more expensive scan runs.
 """
 
 from datetime import datetime, timezone
 import operator
-from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Set, Tuple, Union, FrozenSet
 
 from tinyflux.queries import SimpleQuery, CompoundQuery, Query
 from .point import FieldSet, FieldValue, Point, TagSet
@@ -103,6 +126,12 @@ class Index:
     Provides efficient data structures and searches for TinyFlux data. An Index
     instance is created and its lifetime is handled by a TinyFlux instance.
 
+    Field indexing is opt-in and type-conditional: pass ``indexed_fields``
+    and ``field_index_cardinality_threshold`` to hash-index non-numeric
+    (str/bool) values for the named field keys, in addition to the always-on
+    scanned ``_fields`` structure. See the module docstring for the full
+    design rationale.
+
     Attributes:
         empty: Index contains no items (used in testing).
         valid: Index represents current state of TinyFlux.
@@ -110,20 +139,86 @@ class Index:
 
     _num_items: int
     _tags: Dict[str, Dict[Union[None, str], List[int]]]
+    # Scanned field values: field_key -> list of (idx, value), always
+    # populated for numeric values and for any non-numeric value not
+    # opted into (or demoted from) _indexed_fields.
     _fields: Dict[str, List[Tuple[int, Optional[float]]]]
+    # Hash-indexed field values: field_key -> value -> list of idx.
+    # Only ever holds str/bool values for keys in _indexed_field_keys
+    # that haven't been demoted (see _should_index_field).
+    _indexed_fields: Dict[str, Dict[FieldValue, List[int]]]
+    # Field keys that exceeded field_index_cardinality_threshold and
+    # were folded back into _fields; kept scanned from then on.
+    _demoted_field_keys: Set[str]
+    # Caller-supplied whitelist of field keys eligible for indexing.
+    _indexed_field_keys: FrozenSet[str]
+    # Max distinct values a bucket in _indexed_fields may hold before
+    # its field key is demoted. None disables field indexing entirely.
+    _field_index_cardinality_threshold: Optional[int]
     _measurements: Dict[str, List[int]]
     _timestamps: List[float]
     _valid: bool
     _storage_pos_sorted_by_ts: List[int]
 
-    def __init__(self, valid: bool = True) -> None:
+    def __init__(
+        self,
+        valid: bool = True,
+        indexed_fields: Optional[Iterable[str]] = None,
+        field_index_cardinality_threshold: Optional[int] = None,
+    ) -> None:
         """Initialize an Index.
 
         Accepts a list of Points sorted by time.
 
+        Field indexing is opt-in: pass both ``indexed_fields`` and
+        ``field_index_cardinality_threshold`` together to enable it, or
+        neither to keep the default scan-only behavior. Passing only one
+        of the two is a configuration error and raises ``ValueError``,
+        since each is meaningless without the other.
+
         Args:
             valid: Index represents current state of TinyFlux.
+            indexed_fields: Field keys whose non-numeric (str/bool)
+                values should be hash-indexed instead of scanned.
+                Numeric values for these keys are still scanned, since
+                indexing doesn't help range queries.
+            field_index_cardinality_threshold: Maximum number of
+                distinct values a field key in ``indexed_fields`` may
+                accumulate before it's demoted to scanned storage for
+                the rest of this Index's lifetime. Must be a positive
+                integer.
+
+        Raises:
+            ValueError: If exactly one of ``indexed_fields`` and
+                ``field_index_cardinality_threshold`` is provided, or if
+                ``field_index_cardinality_threshold`` is not a positive
+                integer.
         """
+
+        if indexed_fields and field_index_cardinality_threshold is None:
+            raise ValueError(
+                "field_index_cardinality_threshold must be provided "
+                "when indexed_fields is set."
+            )
+
+        if (
+            field_index_cardinality_threshold is not None
+            and not indexed_fields
+        ):
+            raise ValueError(
+                "indexed_fields must be provided when "
+                "field_index_cardinality_threshold is set."
+            )
+
+        if (
+            field_index_cardinality_threshold is not None
+            and field_index_cardinality_threshold < 1
+        ):
+            raise ValueError(
+                "field_index_cardinality_threshold must be a positive "
+                "integer."
+            )
+
         self._num_items = 0
         self._tags = {}
         self._fields = {}
@@ -132,6 +227,11 @@ class Index:
         self._valid = valid
         self._storage_pos_sorted_by_ts = []
 
+        self._indexed_field_keys = frozenset(indexed_fields or ())
+        self._field_index_cardinality_threshold = (field_index_cardinality_threshold)
+        self._indexed_fields = {}
+        self._demoted_field_keys = set()
+
     @property
     def empty(self) -> bool:
         """Return True if index is empty."""
@@ -139,6 +239,7 @@ class Index:
             not self._num_items
             and not self._tags
             and not self._fields
+            and not self._indexed_fields
             and not self._measurements
             and not self._timestamps
         )
@@ -165,6 +266,7 @@ class Index:
             f"_tags={len(self._tags.keys())}",
             f"_measurements={len(self._measurements.keys())}",
             f"_timestamps={len(self._timestamps)}",
+            f"_indexed_fields={len(self._indexed_fields.keys())}"
         ]
 
         return f'<{type(self).__name__} {", ".join(args)}>'
@@ -216,7 +318,7 @@ class Index:
         """
         # No measurement specified.
         if not measurement:
-            return set(list(self._fields.keys()))
+            return set(self._fields.keys()) | set(self._indexed_fields.keys())
 
         # Measurement specified.
         rst: Set[str] = set({})
@@ -230,6 +332,13 @@ class Index:
 
         for field_key, items in self._fields.items():
             if measurement_items.intersection(set([i[0] for i in items])):
+                rst.add(field_key)
+
+        for field_key, buckets in self._indexed_fields.items():
+            bucket_items = set(
+                idx for indices in buckets.values() for idx in indices
+            )
+            if measurement_items.intersection(bucket_items):
                 rst.add(field_key)
 
         return rst
@@ -248,11 +357,21 @@ class Index:
         """
         # No measurement specified.
         if not measurement:
+            field_values: List[FieldValue] = []
+
             if field_key in self._fields:
-                field_values = [i[1] for i in self._fields[field_key]]
-                return field_values
-            else:
-                return []
+                field_values.extend(i[1] for i in self._fields[field_key])
+
+            if field_key in self._indexed_fields:
+                field_values.extend(
+                    value
+                    for value, indices in self._indexed_fields[
+                        field_key
+                    ].items()
+                    for _ in indices
+                )
+
+            return field_values
 
         # Measurement specified.
         rst: List[FieldValue] = []
@@ -280,6 +399,11 @@ class Index:
                     i[1] for i in items if i[0] in measurement_items
                 ]
                 rst.extend(field_values)
+
+        if field_key in self._indexed_fields:
+            for value, indices in self._indexed_fields[field_key].items():
+                matching_indices = measurement_items.intersection(set(indices))
+                rst.extend(value for _ in matching_indices)
 
         return rst
 
@@ -474,11 +598,17 @@ class Index:
         return
 
     def remove(self, r_items: Set[int]) -> None:
-        """Remove items from the index."""
+        """Remove items from the index.
+
+        Args:
+            r_items: A set of indices to remove, covering both the
+                scanned and hash-indexed field structures.
+        """
         self._remove_timestamps(r_items)
         self._remove_measurements(r_items)
         self._remove_tags(r_items)
         self._remove_fields(r_items)
+        self._remove_indexed_fields(r_items)
         self._num_items -= len(r_items)
 
         return
@@ -510,6 +640,7 @@ class Index:
         self._update_measurements(u_items)
         self._update_tags(u_items)
         self._update_fields(u_items)
+        self._update_indexed_fields(u_items)
 
         return
 
@@ -521,10 +652,113 @@ class Index:
             fields: Dict of Field key/vals.
         """
         for field_key, field_value in fields.items():
+            if self._should_index_field(field_key, field_value):
+                self._insert_indexed_field(idx, field_key, field_value)
+                continue
+
             if field_key not in self._fields:
                 self._fields[field_key] = [(idx, field_value)]
             else:
                 self._fields[field_key].append((idx, field_value))
+
+        return
+
+    def _should_index_field(
+            self, field_key: str, field_value: FieldValue
+    ) -> bool:
+        """Decide whether a field value should go to the hash index.
+
+        A value is indexed only if its key was whitelisted via
+        ``indexed_fields``, that key hasn't since been demoted back to
+        scanned storage (see ``_demote_field_key``), and the value's
+        type is non-numeric (str or bool). Numeric values, including
+        numeric values for an otherwise-indexed key, always fall
+        through to the scanned ``_fields`` structure, since indexing
+        doesn't help range queries.
+
+        Args:
+            field_key: Field key.
+            field_value: Field value to classify.
+
+        Returns:
+            True if this value belongs in ``_indexed_fields``.
+        """
+        if field_key not in self._indexed_field_keys:
+            return False
+
+        if field_key in self._demoted_field_keys:
+            return False
+
+        if isinstance(field_value, bool):
+            return True
+
+        if isinstance(field_value, str):
+            return True
+
+        return False
+
+    def _insert_indexed_field(
+            self, idx: int, field_key:str, field_value: FieldValue
+    ) -> None:
+        """Insert a value into the hash-indexed fields structure.
+
+        Adds ``idx`` to the bucket for ``field_value`` under
+        ``field_key``, then checks the field key's cardinality
+        (distinct-value count) against
+        ``_field_index_cardinality_threshold`` and demotes it if the
+        threshold is exceeded -- this is what makes indexing adaptive.
+
+        Args:
+            idx: Index of the point.
+            field_key: Field key.
+            field_value: Non-numeric (str/bool) field value.
+        """
+        bucket = self._indexed_fields.setdefault(field_key, {})
+
+        if field_value not in bucket:
+            bucket[field_value] = [idx]
+        else:
+            bucket[field_value].append(idx)
+
+        threshold = self._field_index_cardinality_threshold
+
+        if threshold is not None and len(bucket) > threshold:
+            self._demote_field_key(field_key)
+
+        return
+
+    def _demote_field_key(self, field_key: str) -> None:
+        """Demote a field key from hash-indexed to scanned storage.
+
+        Called once a field key's bucket count in ``_indexed_fields``
+        exceeds ``_field_index_cardinality_threshold``, meaning the
+        field has low selectivity (e.g. near-unique or free-text
+        values) and a hash index buys little over a scan. Moves all of
+        the key's existing entries into ``_fields`` (sorted by storage
+        index, to match the ordering scanned inserts would produce) and
+        marks the key as demoted so future values for it always go
+        straight to ``_fields``, for the lifetime of this Index.
+
+        Args:
+            field_key: Field key to demote.
+        """
+        bucket = self._indexed_fields.pop(field_key, {})
+
+        flattened = sorted(
+            (
+                (idx, value)
+                for value, indices in bucket.items()
+                for idx in indices
+            ),
+            key=lambda pair: pair[0],
+        )
+
+        if field_key not in self._fields:
+            self._fields[field_key] = flattened
+        else:
+            self._fields[field_key].extend(flattened)
+
+        self._demoted_field_keys.add(field_key)
 
         return
 
@@ -577,23 +811,41 @@ class Index:
     def _reset(self) -> None:
         """Reset the index.
 
-        Empty the index out.
+        Empty the index out. The field-indexing configuration
+        (``_indexed_field_keys`` and
+        ``_field_index_cardinality_threshold``) is left untouched --
+        only the data (``_indexed_fields``, ``_demoted_field_keys``)
+        clears, so re-``build``ing or re-``insert``ing keeps applying
+        the same indexing policy.
         """
         self._num_items = 0
         self._tags = {}
         self._fields = {}
         self._measurements = {}
         self._timestamps = []
+        self._indexed_fields = {}
+        self._demoted_field_keys = set()
 
         self._valid = True
 
         return
 
-    def _search_fields(self, query: SimpleQuery) -> Set[int]:
-        """Search the index for field matches.
+    def _search_fields(self, query: SimpleQuery, restrict: Optional[Set[int]] = None) -> Set[int]:
+        """Search the scanned (non-indexed) field values for matches.
+
+        Covers numeric values, and any non-numeric value whose field
+        key isn't hash-indexed (not whitelisted, or demoted). See
+        ``_search_indexed_fields`` for the hash-indexed counterpart --
+        both are always unioned together for a field query, since a
+        single field key can have some values scanned and others
+        indexed (e.g. before a key crosses the cardinality threshold).
 
         Args:
             query: A SimpleQuery instance.
+            restrict: If provided, only these storage positions can
+                appear in the result -- used to push a cheaper sibling
+                clause's matches into a compound (AND) query before
+                this scan runs, so the scan can skip non-candidates.
 
         Returns:
             A list of candidates by index value.
@@ -610,34 +862,113 @@ class Index:
                 continue
 
             for idx, test_value in items:
+                if restrict is not None and idx not in restrict:
+                    continue
+
                 if query._test(test_value):
                     rst_items.add(idx)
 
         return rst_items
 
-    def _search_helper(self, query: Optional[Query]) -> IndexResult:
+    def _search_indexed_fields(self, query: SimpleQuery, restrict: Optional[Set[int]] = None) -> Set[int]:
+        """Search the hash-indexed (non-numeric) field values for matches.
+
+        Rather than testing every stored value, this tests the query
+        once per *distinct* value in each bucket and, on a match, adds
+        every index in that bucket at once -- cheap when cardinality is
+        low, which is exactly the regime ``_field_index_cardinality_threshold``
+        keeps this structure in (see ``_demote_field_key``).
+
+        Args:
+            query: A SimpleQuery instance.
+            restrict: If provided, only these storage positions can
+                appear in the result -- see ``_search_fields``.
+
+        Returns:
+            A set of matching storage indices.
+        """
+        rst_items: Set[int] = set([])
+
+        for field_key, buckets in self._indexed_fields.items():
+            for value, items in buckets.items():
+                try:
+                    test_value = query._path_resolver({field_key: value})
+                except Exception:
+                    continue
+
+                if query._test(test_value):
+                    matches = set(items)
+                    if restrict is not None:
+                        matches &= restrict
+                    rst_items = rst_items.union(matches)
+
+        return rst_items
+
+    def _search_helper(self, query: Optional[Query], restrict: Optional[Set[int]] = None) -> IndexResult:
         """Return an IndexResult from a parsed query.
 
-        This method is recursive in order to handle a CompoundQuery.
+        This method is recursive in order to handle a CompoundQuery. For
+        AND, the cheaper operand (per ``_estimate_cost``) runs first and
+        its matches restrict the other operand's search -- this is the
+        compound-query selectivity optimization; see the module
+        docstring and ``_estimate_cost`` for the rationale.
 
         Args:
             query: A Query.
+            restrict: If provided, only these storage positions are
+                eligible to appear in the result. Used internally to
+                thread a cheaper sibling clause's matches down into a
+                more expensive one; top-level callers (``search``)
+                leave this as None.
 
         Returns:
             An IndexResult instance.
         """
         if isinstance(query, CompoundQuery):
             if query.operator == operator.and_:
-                rst1 = self._search_helper(query.query1)
-                rst2 = self._search_helper(query.query2)
-                return rst1 & rst2
+                # AND always has two operands (only NOT's query2 is
+                # None) -- this assert documents that and narrows the
+                # type for mypy.
+                assert query.query2 is not None
+
+                cost1 = self._estimate_cost(query.query1)
+                cost2 = self._estimate_cost(query.query2)
+
+                if cost1 <= cost2:
+                    cheap_query, pricey_query = query.query1, query.query2
+                else:
+                    cheap_query, pricey_query = query.query2, query.query1
+
+                rst_cheap = self._search_helper(cheap_query, restrict)
+
+                # AND with an empty set is always empty -- skip the
+                # pricier branch entirely.
+                if not rst_cheap._items:
+                    return rst_cheap
+
+                rst_pricey = self._search_helper(
+                    pricey_query, rst_cheap._items
+                )
+
+                return rst_cheap & rst_pricey
 
             if query.operator == operator.or_:
-                rst1 = self._search_helper(query.query1)
-                rst2 = self._search_helper(query.query2)
+                # Intersection distributes over union: (A|B)&R ==
+                # (A&R)|(B&R), so pushing restrict into both sides and
+                # unioning is equivalent to computing the OR first and
+                # restricting after -- but cheaper, since each side's
+                # scan-based search can skip more rows.
+                rst1 = self._search_helper(query.query1, restrict)
+                rst2 = self._search_helper(query.query2, restrict)
                 return rst1 | rst2
 
             if query.operator == operator.not_:
+                # restrict is deliberately NOT passed into this inner
+                # call: NOT's complement is taken against the full
+                # universe, not against restrict, so the inner search
+                # must always be unrestricted. restrict is applied to
+                # the finished result below instead, which is always
+                # valid regardless of how that result was computed.
                 rst = self._search_helper(query.query1)
 
                 # For logical-NOT with a FieldQuery, we have to check every
@@ -647,34 +978,135 @@ class Index:
                     and query.query1._point_attr == "_fields"
                 ):
                     rst._items = set(range(self._num_items))
-                    return rst
                 else:
-                    return ~rst
+                    rst = ~rst
+
+                if restrict is not None:
+                    rst._items = rst._items & restrict
+
+                return rst
 
         if isinstance(query, SimpleQuery):
             if query.point_attr == "_time":
                 return IndexResult(
-                    self._search_timestamps(query), self._num_items
+                    self._search_timestamps(query, restrict), self._num_items
                 )
 
             if query.point_attr == "_measurement":
                 return IndexResult(
-                    self._search_measurement(query), self._num_items
+                    self._search_measurement(query, restrict),
+                    self._num_items,
                 )
 
             if query.point_attr == "_tags":
-                return IndexResult(self._search_tags(query), self._num_items)
+                return IndexResult(
+                    self._search_tags(query, restrict), self._num_items
+                )
 
             if query.point_attr == "_fields":
-                return IndexResult(self._search_fields(query), self._num_items)
+                scanned = self._search_fields(query, restrict)
+                indexed = self._search_indexed_fields(query, restrict)
+                return IndexResult(scanned | indexed, self._num_items)
 
         raise TypeError("Query must be SimpleQuery or CompoundQuery.")
 
-    def _search_measurement(self, query: SimpleQuery) -> Set[int]:
+    def _estimate_cost(self, query: Optional[Query]) -> int:
+        """Estimate how many candidate rows a query will examine.
+
+        This is the selectivity heuristic behind the AND-branch
+        reordering in ``_search_helper``: rather than running both
+        sides of an AND in full, the cheaper side (by this estimate)
+        runs first and its matches are used to ``restrict`` the other
+        side, so a selective clause (e.g. an indexed field or a
+        bisected time range) prunes the search space before the more
+        expensive clause runs. The estimate is a size, not a strict
+        cost model -- it approximates "how many rows would this clause
+        alone need to look at or return" without actually running the
+        search, using each point_attr's index structure sizes as a
+        proxy (bisect-backed time comparisons are ~free; indexed/scanned
+        field bucket sizes are known ahead of time; tags and
+        measurements are bounded by their distinct-value counts).
+
+        Args:
+            query: A Query (SimpleQuery or CompoundQuery), or None.
+
+        Returns:
+            A non-negative integer proxy for expected result/scan size.
+            Smaller is cheaper. Falls back to ``self._num_items`` (a
+            full scan) whenever a tighter estimate isn't available.
+        """
+
+        if isinstance(query, CompoundQuery):
+            if query.operator == operator.and_:
+                # An AND can never match more than its cheaper side.
+                return min(
+                    self._estimate_cost(query.query1),
+                    self._estimate_cost(query.query2),
+                )
+
+            if query.operator == operator.or_:
+                return self._estimate_cost(
+                    query.query1
+                ) + self._estimate_cost(query.query2)
+
+            # NOT: no cheap estimate available, fall back to full size.
+            return self._num_items
+
+        if not isinstance(query, SimpleQuery):
+            return self._num_items
+
+        if query.point_attr == "_time":
+            # Bisect-backed operators are effectively free; anything
+            # else falls back to a full scan.
+            if query._operator in (
+                operator.eq,
+                operator.ne,
+                operator.lt,
+                operator.le,
+                operator.gt,
+                operator.ge,
+            ):
+                return 0
+            return self._num_items
+
+        if query.point_attr == "_measurement":
+            # _search_measurement iterates distinct measurements only.
+            return len(self._measurements)
+
+        if query.point_attr == "_tags":
+            # _search_tags iterates every distinct tag key/value pair.
+            return sum(len(v) for v in self._tags.values())
+
+        if query.point_attr == "_fields":
+            field_key = query._path[0] if query._path else None
+
+            if not isinstance(field_key, str):
+                return self._num_items
+
+            cost = 0
+            found = False
+
+            if field_key in self._indexed_fields:
+                cost += len(self._indexed_fields[field_key])
+                found = True
+
+            if field_key in self._fields:
+                cost += len(self._fields[field_key])
+                found = True
+
+            return cost if found else self._num_items
+
+        return self._num_items  # pragma: no cover -- point_attr is
+        # always one of the four checked above, for any query built
+        # through TimeQuery/MeasurementQuery/TagQuery/FieldQuery.
+
+    def _search_measurement(self, query: SimpleQuery, restrict: Optional[Set[int]] = None) -> Set[int]:
         """Search the index for measurement matches.
 
         Args:
             query: A SimpleQuery instance.
+            restrict: If provided, only these storage positions can
+                appear in the result -- see ``_search_fields``.
 
         Returns:
             A list of matches by index value.
@@ -687,15 +1119,20 @@ class Index:
 
             # If it matches, update the list.
             if query._test(test_value):
-                rst_items = rst_items.union(set(items))
+                matched = set(items)
+                if restrict is not None:
+                    matched &= restrict
+                rst_items = rst_items.union(matched)
 
         return rst_items
 
-    def _search_tags(self, query: SimpleQuery) -> Set[int]:
+    def _search_tags(self, query: SimpleQuery, restrict: Optional[Set[int]] = None) -> Set[int]:
         """Search the index for tag matches.
 
         Args:
             query: A SimpleQuery instance.
+            restrict: If provided, only these storage positions can
+                appear in the result -- see ``_search_fields``.
 
         Returns:
             A list of matches as index values.
@@ -712,24 +1149,32 @@ class Index:
 
                 # If it matches, update the list.
                 if query._test(test_value):
-                    rst_items = rst_items.union(set(items))
+                    matched = set(items)
+                    if restrict is not None:
+                        matched &= restrict
+                    rst_items = rst_items.union(matched)
 
         return rst_items
 
-    def _search_timestamps(self, query: SimpleQuery) -> Set[int]:
+    def _search_timestamps(self, query: SimpleQuery, restrict: Optional[Set[int]] = None) -> Set[int]:
         """Search for a timestamp.
 
         Search function for searching the timestamp index.
 
         Args:
-            func: The operator or test of a query.
-            rhs: The right-hand-side of the operator.
+            query: A SimpleQuery instance.
+            restrict: If provided, only these storage positions can
+                appear in the result -- see _search_fields.
 
         Returns:
             A list of matches as a list of indices.
         """
         op = query._operator
         rhs = query._rhs
+
+        def apply_restrict(items: Set[int]) -> Set[int]:
+            """Apply restrict, if provided, to a bisect-derived result."""
+            return items if restrict is None else items & restrict
 
         # Exact timestamp match.
         if op == operator.eq:
@@ -749,14 +1194,14 @@ class Index:
                 results.add(self._storage_pos_sorted_by_ts[match])
                 match += 1
 
-            return results
+            return apply_restrict(results)
 
         # Anything except exact timestamp match.
         elif op == operator.ne:
             # Find the exact match, or return full set if None.
             match = find_eq(self._timestamps, rhs.timestamp())
             if match is None:
-                return set(self._storage_pos_sorted_by_ts)
+                return apply_restrict(set(self._storage_pos_sorted_by_ts))
 
             # Find the other timestamps with same value.
             results = set([self._storage_pos_sorted_by_ts[match]])
@@ -769,7 +1214,9 @@ class Index:
                 results.add(self._storage_pos_sorted_by_ts[match])
                 match += 1
 
-            return set(self._storage_pos_sorted_by_ts).difference(results)
+            return apply_restrict(
+                set(self._storage_pos_sorted_by_ts).difference(results)
+            )
 
         # Everything less than rhs.
         elif op == operator.lt:
@@ -777,7 +1224,9 @@ class Index:
             if match is None:
                 return set([])
 
-            return set(self._storage_pos_sorted_by_ts[: match + 1])
+            return apply_restrict(
+                set(self._storage_pos_sorted_by_ts[: match + 1])
+            )
 
         # Every less than or equal to rhs.
         elif op == operator.le:
@@ -785,7 +1234,9 @@ class Index:
             if match is None:
                 return set([])
 
-            return set(self._storage_pos_sorted_by_ts[: match + 1])
+            return apply_restrict(
+                set(self._storage_pos_sorted_by_ts[: match + 1])
+            )
 
         # Everything greater than rhs.
         elif op == operator.gt:
@@ -793,7 +1244,7 @@ class Index:
             if match is None:
                 return set([])
 
-            return set(self._storage_pos_sorted_by_ts[match:])
+            return apply_restrict(set(self._storage_pos_sorted_by_ts[match:]))
 
         # Everything greater than or equal to rhs.
         elif op == operator.ge:
@@ -801,7 +1252,7 @@ class Index:
             if match is None:
                 return set([])
 
-            return set(self._storage_pos_sorted_by_ts[match:])
+            return apply_restrict(set(self._storage_pos_sorted_by_ts[match:]))
 
         # All other operators.
         else:
@@ -809,6 +1260,9 @@ class Index:
             for idx, timestamp in zip(
                 self._storage_pos_sorted_by_ts, self._timestamps
             ):
+                if restrict is not None and idx not in restrict:
+                    continue
+
                 if query._test(
                     query._path_resolver(
                         datetime.fromtimestamp(timestamp).astimezone(
@@ -834,6 +1288,36 @@ class Index:
                 new_fields[field_key] = new_items
 
         self._fields = new_fields
+
+        return
+
+    def _remove_indexed_fields(self, r_items: Set[int]) -> None:
+        """Remove indices from the hash-indexed fields structure.
+
+        Mirrors ``_remove_fields``, but operates on
+        ``_indexed_fields``'s value -> [idx] buckets instead of a flat
+        list. Empty buckets and empty field keys are dropped entirely,
+        rather than left around, so an emptied-out indexed field key
+        doesn't linger in ``get_field_keys()``.
+
+        Args:
+            r_items: A set of indices to remove.
+        """
+        new_indexed_fields: Dict[str, Dict[FieldValue, List[int]]] = {}
+
+        for field_key, buckets in self._indexed_fields.items():
+            new_buckets: Dict[FieldValue, List[int]] = {}
+
+            for value, old_items in buckets.items():
+                new_items = [i for i in old_items if i not in r_items]
+
+                if new_items:
+                    new_buckets[value] = new_items
+
+            if new_buckets:
+                new_indexed_fields[field_key] = new_buckets
+
+        self._indexed_fields = new_indexed_fields
 
         return
 
@@ -905,6 +1389,25 @@ class Index:
                 (u_items[i[0]], i[1]) if i[0] in u_items else i
                 for i in old_items
             ]
+
+        return
+
+    def _update_indexed_fields(self, u_items: Dict[int, int]) -> None:
+        """Update the hash-indexed fields structure.
+
+        Mirrors ``_update_fields``: remaps storage indices in place for
+        an update (compact/rewrite) operation, without touching bucket
+        membership -- a value's bucket doesn't change just because its
+        storage position did.
+
+        Args:
+            u_items: A mapping of old indices to new indices.
+        """
+        for field_key, buckets in self._indexed_fields.items():
+            for value, old_items in buckets.items():
+                self._indexed_fields[field_key][value] = [
+                    u_items[i] if i in u_items else i for i in old_items
+                ]
 
         return
 
