@@ -119,6 +119,19 @@ def test_insert_time_method():
     assert index._timestamps == [t1.timestamp(), t2.timestamp()]
 
 
+def test_earliest_and_latest_time_properties():
+    """Test earliest_time and latest_time properties of Index."""
+    index = Index()  # empty index to insert timestamps into directly
+
+    t1 = datetime.now(timezone.utc)
+    t2 = t1 + timedelta(seconds=5)
+    index._insert_time(t1)
+    index._insert_time(t2)
+
+    assert index.earliest_time == t1
+    assert index.latest_time == t2
+
+
 def test_index_measurements_method():
     """Test _insert_measurements helper of Index."""
     index = Index()
