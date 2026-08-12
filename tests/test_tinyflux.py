@@ -783,6 +783,41 @@ def test_remove_all():
     assert db.index.empty
 
 
+def test_remove_keeps_timestamp_index_in_sync_with_storage():
+    """Test that removing Points doesn't desync the timestamp index.
+
+    'update' can leave storage order and time order out of step (a
+    Point's time can move without its storage position moving), which
+    forces a non-identity mapping between the index's sorted-by-time
+    positions and storage positions. A later 'remove' has to keep that
+    mapping correct, not just shrink the timestamp list, or subsequent
+    TimeQuery searches silently return stale results.
+    """
+    db = TinyFlux(storage=MemoryStorage)  # fresh in-memory db
+    now = datetime.now(timezone.utc)
+
+    # Eight points, inserted in time order, so storage order matches
+    # time order to start with.
+    for i in range(8):
+        db.insert(Point(time=now + timedelta(seconds=i), fields={"v": i}))
+
+    # Move v=1 into the far future and v=6 into the far past, without
+    # touching their storage slots - this is what breaks the identity
+    # mapping between storage position and time-sorted position.
+    db.update(FieldQuery().v == 1, time=now + timedelta(seconds=100))
+    db.update(FieldQuery().v == 6, time=now - timedelta(seconds=100))
+
+    # Remove two points via the index-assisted path.
+    db.remove(FieldQuery().v.test(lambda v: v in (2, 4)))
+
+    # Compute the correct answer directly from storage, then compare
+    # against what the (possibly desynced) index-backed search returns.
+    ground_truth = sorted(p.fields["v"] for p in db.all() if p.time < now)
+    result = sorted(p.fields["v"] for p in db.search(TimeQuery() < now))
+
+    assert result == ground_truth == [6]
+
+
 def test_search():
     """Test search method."""
     db = TinyFlux(storage=MemoryStorage, auto_index=False)

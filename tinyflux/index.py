@@ -9,6 +9,7 @@ An IndexResult returns the indices of relevant TinyFlux queries for further
 handling, usually as an input to a storage retrieval.
 """
 
+import bisect  # used to adjust storage positions after removal
 from datetime import datetime, timezone
 import operator
 from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
@@ -147,6 +148,14 @@ class Index:
     def valid(self) -> bool:
         """Return an empty index."""
         return self._valid
+
+    @property
+    def earliest_time(self) -> datetime:
+        """Return the earliest time in the index."""
+        # _timestamps is kept sorted ascending, so index 0 is earliest.
+        return datetime.fromtimestamp(self._timestamps[0]).astimezone(
+            timezone.utc
+        )
 
     @property
     def latest_time(self) -> datetime:
@@ -879,18 +888,28 @@ class Index:
         return
 
     def _remove_timestamps(self, r_items: Set[int]) -> None:
-        """Remove indices from timestamps index.
-
+        """Remove items from the timestamp index.
+        'r_items' contains storage positions, while '_timestamps' is
+        sorted by time. Rebuild the mapping and shift surviving storage
+        positions after removal so it stays in sync with storage compaction.
         Args:
-            r_items: A set of indices to remove.
+            r_items: A set of storage-position indices to remove.
         """
-        new_timestamps = []
+        # Pair timestamps with their storage positions and drop removed items.
+        kept = [
+            (ts, pos)
+            for ts, pos in zip(self._timestamps, self._storage_pos_sorted_by_ts)
+            if pos not in r_items
+        ]
 
-        for i, ts in enumerate(self._timestamps):
-            if i not in r_items:
-                new_timestamps.append(ts)
+        # Sort removed positions so bisect can count how many precede each survivor.
+        removed_sorted = sorted(r_items)
 
-        self._timestamps = new_timestamps
+        self._timestamps = [ts for ts, _ in kept]
+        # Shift surviving storage positions to match storage compaction.
+        self._storage_pos_sorted_by_ts = [
+            pos - bisect.bisect_left(removed_sorted, pos) for _, pos in kept
+        ]
 
         return
 
