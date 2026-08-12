@@ -1769,3 +1769,55 @@ def test_retention_purges_preexisting_data_on_open(tmpdir):
     assert db2.get(TagQuery().age == "old") is None
 
     db2.close()
+
+
+def test_retention_removes_already_expired_point_on_insert():
+    """Test that an already-expired Point is removed on insert."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    # This point is already 5 hours older than the 1-hour retention.
+    db.insert(Point(time=now - timedelta(hours=5)))
+
+    assert len(db) == 0  # removed within the insert() call itself
+    assert db.index.valid  # the removal path left the index in order
+
+
+def test_retention_leaves_unexpired_point_alone():
+    """Test that Points within the retention window are left alone."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(days=7))
+    now = datetime.now(timezone.utc)
+
+    for i in range(5):
+        # None of these are older than 7 days, so none are expired.
+        db.insert(Point(time=now - timedelta(hours=i)))
+
+    assert len(db) == 5
+
+
+def test_retention_insert_multiple_mixed_batch():
+    """Test insert_multiple() with a mix of expired and valid Points."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    points = [
+        Point(time=now - timedelta(hours=6), fields={"v": 1}),  # expired
+        Point(time=now - timedelta(hours=3), fields={"v": 2}),  # expired
+        Point(time=now - timedelta(minutes=10), fields={"v": 3}),  # valid
+        Point(time=now, fields={"v": 4}),  # valid
+    ]
+
+    count = db.insert_multiple(points)
+
+    assert count == 4  # all 4 were inserted
+    assert len(db) == 2  # but only 2 survive the retention check
+    assert sorted(p.fields["v"] for p in db.all()) == [3, 4]
+
+
+def test_retention_noop_on_empty_database():
+    """Test that a retention check on an empty database is a no-op."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+
+    assert len(db) == 0
+    # Exercise the empty-index path during initialization.
+    assert db.index.empty

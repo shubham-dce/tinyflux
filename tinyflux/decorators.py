@@ -9,6 +9,7 @@ handle temporary storage initialization and cleanup when required.
 Decorators included:
 - `append_op`: Ensures storage can be appended to before executing the method.
 - `read_op`: Ensures storage can be read from, with optional reindexing.
+- `retention_op`: Runs an opportunistic retention check after a write.
 - `temp_storage_op`: Handles temporary storage initialization and cleanup for
   operations.
 - `write_op`: Ensures storage can be written to before executing the method.
@@ -51,6 +52,26 @@ def read_op(method: Callable[..., Any]) -> Callable[..., Any]:
             self.reindex()
 
         return method(self, *args, **kwargs)
+
+    return op
+
+
+def retention_op(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a retention check after the wrapped write operation.
+
+    This decorator should be outermost so temporary storage used by the
+    wrapped operation is cleaned up before retention calls remove().
+    """
+
+    @wraps(method)
+    def op(self: Any, *args: Any, **kwargs: Any) -> Any:
+        """Decorate."""
+        rst = method(self, *args, **kwargs)
+
+        # Check retention after the write has completed.
+        self._maybe_enforce_retention()
+
+        return rst
 
     return op
 

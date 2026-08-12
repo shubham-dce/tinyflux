@@ -15,7 +15,13 @@ from typing import (
     Union,
 )
 
-from .decorators import read_op, write_op, temp_storage_op, append_op
+from .decorators import (
+    read_op,
+    write_op,
+    temp_storage_op,
+    append_op,
+    retention_op,
+)
 from .index import Index
 from .measurement import Measurement
 from .point import (
@@ -654,6 +660,7 @@ class TinyFlux:
 
         return rst
 
+    @retention_op
     @append_op
     def insert(
         self,
@@ -677,6 +684,7 @@ class TinyFlux:
         """
         return self._insert_helper([point], measurement, compact_key_prefixes)
 
+    @retention_op
     @append_op
     def insert_multiple(
         self,
@@ -1376,6 +1384,53 @@ class TinyFlux:
             self._index.invalidate()
 
         return total_count
+
+    def _maybe_enforce_retention(self) -> None:
+        """Check retention after a write, if a policy is configured.
+        A valid index lets us check the oldest timestamp in O(1). Without an
+        index, retention requires a full storage scan, so checks are throttled.
+        The first check still runs regardless of the interval.
+        """
+        if self._retention is None:
+            # No policy configured, nothing to do here.
+            return
+
+        # Cheap path: index is valid, so we already know the oldest time.
+        if self._auto_index and self._index.valid:
+            if self._index.empty:
+                # Nothing indexed yet, so nothing can be expired.
+                return
+
+            # Everything older than this is eligible for removal.
+            cutoff = datetime.now(timezone.utc) - self._retention
+
+            if self._index.earliest_time >= cutoff:
+                # If the oldest point is still within retention, all others are too.
+                return
+
+            # An expired point exists; perform the removal.
+            self.enforce_retention()
+
+            return
+
+        # No index available, so throttle the full scan by write count.
+        self._writes_since_retention_check += 1
+
+        # Always check once, then throttle full scans by write count.
+        due = (
+            not self._retention_checked_once
+            or self._writes_since_retention_check
+            >= self._retention_check_interval
+        )
+
+        if not due:
+            # Skip the scan until the next scheduled check.
+            return
+
+        self.enforce_retention()
+        # Reset the throttle state now that a real check has run.
+        self._writes_since_retention_check = 0
+        self._retention_checked_once = True
 
     def _remove_helper(
         self, query: Query, measurement: Optional[str] = None
