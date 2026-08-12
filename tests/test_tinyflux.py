@@ -1659,3 +1659,60 @@ def test_all_get_methods_parity_storage_vs_index():
     assert sorted(
         db_test.get_tag_values(["device"], "measurement2")["device"]
     ) == ["C", "D"]
+
+
+def test_retention_off_by_default():
+    """Test that retention is off unless explicitly configured."""
+    db = TinyFlux(storage=MemoryStorage)
+
+    assert db.retention is None
+
+    # Insert an ancient point and a fresh one with no policy set.
+    db.insert(Point(time=datetime.now(timezone.utc) - timedelta(days=3650)))
+    db.insert(Point(time=datetime.now(timezone.utc)))
+
+    assert len(db) == 2  # nothing gets auto-removed without a policy
+
+
+def test_retention_constructor_validation():
+    """Test validation of the retention constructor args."""
+    # None disables retention outright.
+    assert TinyFlux(storage=MemoryStorage, retention=None).retention is None
+    
+    assert TinyFlux(
+        storage=MemoryStorage, retention=60
+    ).retention == timedelta(seconds=60)
+    
+    assert TinyFlux(
+        storage=MemoryStorage, retention=90.5
+    ).retention == timedelta(seconds=90.5)
+    
+    assert TinyFlux(
+        storage=MemoryStorage, retention=timedelta(hours=2)
+    ).retention == timedelta(hours=2)
+
+    # Zero and negative durations should all be rejected.
+    for bad in (0, -5, timedelta(seconds=0), timedelta(seconds=-1)):
+        with pytest.raises(ValueError, match="positive duration"):
+            TinyFlux(storage=MemoryStorage, retention=bad)
+
+    # Include bool here because it is an int subclass.
+    for bad in ("2 hours", True, False, [3600], object()):
+        with pytest.raises(TypeError, match="'retention' must be"):
+            TinyFlux(storage=MemoryStorage, retention=bad)
+
+    TinyFlux(storage=MemoryStorage, retention_check_interval=5)
+
+    # Invalid interval types.
+    for bad_type in (2.5, "5", True, False, None):
+        with pytest.raises(
+            TypeError, match="'retention_check_interval' must be"
+        ):
+            TinyFlux(storage=MemoryStorage, retention_check_interval=bad_type)
+
+    # Zero and negative intervals are invalid.
+    for bad_value in (0, -3):
+        with pytest.raises(
+            ValueError, match="'retention_check_interval' must be"
+        ):
+            TinyFlux(storage=MemoryStorage, retention_check_interval=bad_value)

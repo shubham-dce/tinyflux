@@ -1,7 +1,7 @@
 """The main module of the TinyFlux package, containing the TinyFlux class."""
 
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import (
     Any,
     Callable,
@@ -81,7 +81,14 @@ class TinyFlux:
     _measurements: Dict[str, Measurement]
     _open: bool
 
-    def __init__(self: Any, *args: Any, auto_index: bool = True, **kwargs: Any):
+    def __init__(
+        self: Any,
+        *args: Any,
+        auto_index: bool = True,
+        retention: Union[int, float, timedelta, None] = None,
+        retention_check_interval: int = 100,
+        **kwargs: Any,
+    ):
         """Initialize a new instance of TinyFlux.
 
         If 'auto_index' is set to True, an index will be built in-memory for
@@ -91,8 +98,19 @@ class TinyFlux:
         into TinyFlux immediately after initializing the DB, set
         'auto-index' to False.
 
+        'retention' is off by default, so data is kept forever unless a
+        caller removes it, same as before. If set, Points older than the
+        given duration become eligible for automatic removal.
+
         Args:
             auto_index: Re-indexing of data will be performed automatically.
+            retention: How long a Point is kept before it's eligible for
+                removal, as a timedelta or a number of seconds. None
+                (default) disables retention.
+            retention_check_interval: Number of write ops between
+                full-storage scans for expired data, used only when there's
+                no valid index to check cheaply. No effect if 'retention'
+                isn't set.
             storage: Class of Storage instance.
         """
         self._auto_index = auto_index
@@ -110,6 +128,13 @@ class TinyFlux:
         self._measurements = {}
         self._open = True
 
+        # Set up retention checks for the no-index path.
+        self._retention = self._validate_retention(retention)
+        self._validate_retention_check_interval(retention_check_interval)
+        self._retention_check_interval = retention_check_interval
+        self._writes_since_retention_check = 0
+        self._retention_checked_once = False
+
         # Reindex if auto_index is True.
         if self._auto_index and not self._storage._initially_empty:
             self.reindex()
@@ -123,6 +148,11 @@ class TinyFlux:
     def index(self) -> Index:
         """Get a reference to the index instance."""
         return self._index
+
+    @property
+    def retention(self) -> Optional[timedelta]:
+        """Get the current retention policy, or None if not set."""
+        return self._retention  # normalized timedelta, or None
 
     def __enter__(self) -> "TinyFlux":
         """Use the database as a context manager.
@@ -1591,3 +1621,67 @@ class TinyFlux:
             )
 
         return update_count
+
+    @staticmethod
+    def _validate_retention(
+        retention: Union[int, float, timedelta, None],
+    ) -> Optional[timedelta]:
+        """Validate and normalize a 'retention' argument.
+
+        Args:
+            retention: A timedelta, a number of seconds, or None.
+
+        Returns:
+            The retention period as a timedelta, or None if disabled.
+
+        Raises:
+            TypeError if retention isn't a timedelta, int, float, or None.
+            ValueError if retention isn't a positive duration.
+        """
+        if retention is None:
+            # None always means "disabled", regardless of other args.
+            return None
+
+        # Reject bool explicitly since bool is a subclass of int.
+        if isinstance(retention, bool) or not isinstance(
+            retention, (int, float, timedelta)
+        ):
+            raise TypeError(
+                "'retention' must be a timedelta, an int or float number "
+                "of seconds, or None."
+            )
+
+        # Normalize numeric values to timedelta.
+        duration = (
+            retention
+            if isinstance(retention, timedelta)
+            else timedelta(seconds=retention)
+        )
+
+        if duration <= timedelta(0):
+            # Retention must be positive.
+            raise ValueError("'retention' must be a positive duration.")
+
+        return duration
+
+    @staticmethod
+    def _validate_retention_check_interval(interval: int) -> None:
+        """Validate a 'retention_check_interval' argument.
+
+        Args:
+            interval: Number of write ops between full-scan retention
+                checks, used when there's no valid index to consult.
+
+        Raises:
+            TypeError if interval isn't an int.
+            ValueError if interval isn't positive.
+        """
+        # Reject bool explicitly since bool is a subclass of int.
+        if isinstance(interval, bool) or not isinstance(interval, int):
+            raise TypeError("'retention_check_interval' must be an int.")
+
+        if interval <= 0:
+            # The check interval must be positive.
+            raise ValueError(
+                "'retention_check_interval' must be a positive int."
+            )
