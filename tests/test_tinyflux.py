@@ -1716,3 +1716,56 @@ def test_retention_constructor_validation():
             ValueError, match="'retention_check_interval' must be"
         ):
             TinyFlux(storage=MemoryStorage, retention_check_interval=bad_value)
+
+
+def test_enforce_retention_is_noop_without_a_policy():
+    """Test that enforce_retention() is a no-op when retention is unset."""
+    db = TinyFlux(storage=MemoryStorage)  # no retention configured
+    db.insert(Point(time=datetime.now(timezone.utc) - timedelta(days=30)))
+
+    assert db.enforce_retention() == 0  # nothing to enforce
+    assert len(db) == 1  # the ancient point is still there
+
+
+def test_enforce_retention_removes_expired_points():
+    """Test that enforce_retention() removes Points past the policy."""
+    db = TinyFlux(
+        storage=MemoryStorage,
+        auto_index=False,  # avoids the cheap index-based check path
+        retention=timedelta(hours=1),
+        retention_check_interval=1000,  # large, so throttling matters here
+    )
+    now = datetime.now(timezone.utc)
+
+    # First write always gets checked, but nothing's expired yet.
+    db.insert(Point(time=now))
+    # Second write is throttled (interval=1000), so this stays for now.
+    db.insert(Point(time=now - timedelta(hours=5)))
+
+    assert len(db) == 2  # both points still present, throttle held it back
+
+    removed = db.enforce_retention()  # forces a check, bypassing throttle
+
+    assert removed == 1  # only the expired point comes out
+    assert len(db) == 1
+
+
+def test_retention_purges_preexisting_data_on_open(tmpdir):
+    """Test that opening an existing store purges already-expired data."""
+    path = os.path.join(tmpdir, "retention.csv")  # real file on disk
+    now = datetime.now(timezone.utc)
+
+    # Write an old point and a new one with no retention policy yet.
+    db = TinyFlux(path, storage=CSVStorage)
+    db.insert(Point(time=now - timedelta(days=14), tags={"age": "old"}))
+    db.insert(Point(time=now, tags={"age": "new"}))
+    db.close()
+
+    # Reopen the same file, this time with a retention policy.
+    db2 = TinyFlux(path, storage=CSVStorage, retention=timedelta(hours=1))
+
+    assert len(db2) == 1  # the old point was purged on open
+    assert db2.get(TagQuery().age == "new") is not None
+    assert db2.get(TagQuery().age == "old") is None
+
+    db2.close()
