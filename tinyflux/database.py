@@ -31,6 +31,7 @@ from .queries import (
     MeasurementQuery,
     SimpleQuery,
     TagQuery,
+    TimeQuery,
     Query,
 )
 from .storages import CSVStorage, Storage
@@ -138,6 +139,10 @@ class TinyFlux:
         # Reindex if auto_index is True.
         if self._auto_index and not self._storage._initially_empty:
             self.reindex()
+
+        # If retention is enabled, clean up already-expired points on open.
+        if self._retention is not None:
+            self.enforce_retention()
 
     @property
     def storage(self) -> Storage:
@@ -341,6 +346,28 @@ class TinyFlux:
             del self._measurements[name]
 
         return self._remove_helper(MeasurementQuery() == name, name)
+
+    def enforce_retention(self) -> int:
+        """Force an immediate retention check, bypassing the throttle.
+
+        No-op if no retention policy is set. Useful if you'd rather
+        trigger cleanup from your own schedule (e.g. a cron job).
+
+        Returns:
+            The count of Points removed.
+
+        Raises:
+            OSError if storage cannot be written to.
+        """
+        if self._retention is None:
+            # No retention policy means nothing to enforce.
+            return 0
+
+        # Remove points older than the retention cutoff.
+        cutoff = datetime.now(timezone.utc) - self._retention
+
+        # Reuse remove()'s own deletion path rather than duplicating it.
+        return self.remove(TimeQuery() < cutoff)
 
     @read_op
     def get(
