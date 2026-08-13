@@ -574,6 +574,11 @@ class BinaryStorage(Storage):
 
     _MAGIC = b"TFLXBIN1"
 
+    # B = 1 byte, flags
+    # H = 2 bytes, string lengths and tag/field counts
+    # I = 4 bytes, record length prefix
+    # q = 8 bytes signed, timestamps (microseconds since epoch)
+    # d = 8 bytes, floating-point field values
     _U8 = struct.Struct("<B")
     _U16 = struct.Struct("<H")
     _U32 = struct.Struct("<I")
