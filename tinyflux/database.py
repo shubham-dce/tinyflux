@@ -1038,6 +1038,7 @@ class TinyFlux:
 
         return [i[0] if len(keys) == 1 else tuple(i) for i in results]
 
+    @retention_op
     @read_op
     @write_op
     @temp_storage_op
@@ -1082,6 +1083,7 @@ class TinyFlux:
             unset_tags=unset_tags,
         )
 
+    @retention_op
     @read_op
     @write_op
     @temp_storage_op

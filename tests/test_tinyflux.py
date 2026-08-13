@@ -1909,3 +1909,80 @@ def test_enforce_retention_bypasses_throttle():
 
     assert removed == 1
     assert len(db) == 1
+
+
+def test_retention_update_expired():
+    """Test updating a Point's time into the expired range."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    db.insert(Point(time=now, fields={"v": 1}))
+    db.insert(Point(time=now, fields={"v": 2}))
+
+    # Move v=2 outside the retention window.
+    updated = db.update(FieldQuery().v == 2, time=now - timedelta(hours=8))
+
+    assert updated == 1
+    assert len(db) == 1  # retention removed it right after
+    assert db.get(FieldQuery().v == 1) is not None
+    assert db.get(FieldQuery().v == 2) is None
+
+
+def test_retention_update_no_match():
+    """Test that an update() matching nothing doesn't affect retention."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    db.insert(Point(time=now, fields={"v": 1}))
+
+    # No point has v == 999, so nothing gets updated.
+    updated = db.update(FieldQuery().v == 999, fields={"v": 2})
+
+    assert updated == 0  # nothing matched
+    assert len(db) == 1  # the retention check after still ran harmlessly
+
+
+def test_retention_update_all_expired():
+    """Test update_all() moving every Point's time into the expired range."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    db.insert(Point(time=now))
+    db.insert(Point(time=now))
+
+    # Every point's time moves 9 hours into the past at once.
+    updated = db.update_all(time=lambda _: now - timedelta(hours=9))
+
+    assert updated == 2  # both points were touched by the update
+    assert len(db) == 0  # both were then removed by retention
+    assert db.index.valid
+    assert db.index.empty
+
+
+def test_retention_across_measurements():
+    """Test that retention is a database-wide policy."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    # Two different measurements, both with an expired point.
+    db.insert(Point(measurement="sensor-a", time=now - timedelta(hours=5)))
+    db.insert(Point(measurement="sensor-b", time=now - timedelta(hours=5)))
+
+    assert len(db) == 0  # retention isn't scoped to one measurement
+
+
+def test_retention_measurement():
+    """Test that retention applies to writes made via a Measurement."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    m = db.measurement("readings")  # Measurement delegates to db methods
+    now = datetime.now(timezone.utc)
+
+    m.insert(Point(time=now - timedelta(hours=3)))  # expired on arrival
+    assert len(m) == 0
+
+    m.insert(Point(time=now))  # fresh, so it survives
+    assert len(m) == 1
+
+    # Update the remaining point outside the retention window.
+    m.update(MeasurementQuery().noop(), time=now - timedelta(hours=3))
+    assert len(m) == 0
