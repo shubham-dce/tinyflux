@@ -139,6 +139,16 @@ hot_days = temps.search(FieldQuery().value > 30)
 - Good for moderate datasets (<100K points)
 - Persistent across restarts
 
+### Binary Storage
+- Packed binary format, smaller on disk than CSV
+- Same crash-safety as CSV storage
+- Not human-readable
+
+```python
+from tinyflux import BinaryStorage
+db = TinyFlux("my_db.tinyflux", storage=BinaryStorage)
+```
+
 ### Memory Storage
 - Ultra-fast queries (50-855 QPS)
 - Perfect for high-frequency applications
