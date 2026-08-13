@@ -1986,3 +1986,44 @@ def test_retention_measurement():
     # Update the remaining point outside the retention window.
     m.update(MeasurementQuery().noop(), time=now - timedelta(hours=3))
     assert len(m) == 0
+
+
+def test_set_retention():
+    """Test that set_retention() purges Points already past the policy."""
+    db = TinyFlux(storage=MemoryStorage)
+    now = datetime.now(timezone.utc)
+
+    db.insert(Point(time=now - timedelta(hours=6)))
+    db.insert(Point(time=now))
+
+    assert db.retention is None  # no policy set yet
+
+    removed = db.set_retention(timedelta(hours=1))
+
+    assert removed == 1
+    assert len(db) == 1
+    assert db.retention == timedelta(hours=1)  # policy is now recorded
+
+
+def test_set_retention_disable():
+    """Test that set_retention(None) turns retention back off."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+
+    assert db.set_retention(None) == 0  # nothing to purge when disabling
+    assert db.retention is None
+
+    # Retention is disabled, so an old point should remain.
+    db.insert(Point(time=datetime.now(timezone.utc) - timedelta(days=100)))
+
+    assert len(db) == 1
+
+
+def test_set_retention_validation():
+    """Test that set_retention() validates its argument."""
+    db = TinyFlux(storage=MemoryStorage)
+
+    with pytest.raises(ValueError, match="positive duration"):
+        db.set_retention(-1)  # negative duration is invalid
+
+    with pytest.raises(TypeError, match="'retention' must be"):
+        db.set_retention("forever")  # wrong type entirely

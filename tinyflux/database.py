@@ -1038,6 +1038,33 @@ class TinyFlux:
 
         return [i[0] if len(keys) == 1 else tuple(i) for i in results]
 
+    def set_retention(
+        self, retention: Union[int, float, timedelta, None]
+    ) -> int:
+        """Set, change, or disable the retention policy.
+        Any Points that are already past the new retention period are
+        removed immediately.
+
+        Args:
+            retention: How long to keep a Point around, as a timedelta or
+                a number of seconds. None disables retention.
+
+        Returns:
+            The count of Points removed as a result of the change.
+
+        Raises:
+            OSError if storage cannot be written to.
+        """
+        # Reuse the same validation the constructor uses.
+        self._retention = self._validate_retention(retention)
+
+        if self._retention is None:
+            # Retention just got turned off. nothing to change.
+            return 0
+
+        # Apply the new policy right away.
+        return self.enforce_retention()
+
     @retention_op
     @read_op
     @write_op
