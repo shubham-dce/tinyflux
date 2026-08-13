@@ -39,6 +39,51 @@ To recap, these are the two methods supporting the removal of data.
 | ``db.remove_all()``    | Remove all points.                            |
 +------------------------+-----------------------------------------------+
 
+Retention Policy
+=================
+
+If you're running TinyFlux for a long-lived application, you may only care about the last N days/weeks/months of data, and would rather not write and schedule your own cleanup job around ``remove()``. TinyFlux can do this for you with an optional retention policy.
+
+This is off by default -- data is kept forever, exactly like before -- so nothing changes unless you opt in.
+
+To turn it on, pass ``retention`` to the constructor, either as a ``timedelta`` or a number of seconds:
+
+>>> from datetime import timedelta
+>>> db = TinyFlux("db.csv", retention=timedelta(days=30))
+
+Points older than 30 days become eligible for automatic removal. This is a database-wide policy -- it isn't scoped to a particular measurement.
+
+You can change or disable the policy at any time with ``set_retention()``. Any points that are already past the new retention period are removed right away:
+
+>>> db.set_retention(timedelta(days=7))
+3
+>>> db.set_retention(None)  # Turn retention off again.
+0
+
+.. note::
+
+    Retention checks run on insert and update operations. When the index is valid, checking the oldest timestamp is O(1). Without a valid index,
+    full scans are limited by ``retention_check_interval`` (100 by default).
+
+    Use ``db.enforce_retention()`` to run a check immediately.
+
+The current policy is available via the ``retention`` property, or ``None`` if it's off:
+
+>>> db.retention
+datetime.timedelta(days=7)
+
++---------------------------------+-------------------------------------------------------------------+
+| **Methods**                                                                                         |
++---------------------------------+-------------------------------------------------------------------+
+| ``db.retention``                | The current retention policy as a ``timedelta``, or ``None``.     |
++---------------------------------+-------------------------------------------------------------------+
+| ``db.set_retention(retention)`` | Set, change, or disable the retention policy. Purges anything     |
+|                                 | already past the new policy immediately.                          |
++---------------------------------+-------------------------------------------------------------------+
+| ``db.enforce_retention()``      | Force a retention check now, bypassing the throttle.              |
++---------------------------------+-------------------------------------------------------------------+
+
+
 Removing Tags and Fields
 ========================
 

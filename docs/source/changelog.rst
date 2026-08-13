@@ -1,6 +1,26 @@
 Changelog
 =========
 
+Unreleased
+^^^^^^^^^^
+
+**Retention Policy**
+
+**New Features:**
+
+* Added an optional data retention policy, off by default so existing behavior is unchanged unless you opt in
+
+  - New ``retention`` constructor argument (a ``timedelta`` or a number of seconds) automatically removes Points older than that duration
+  - New ``set_retention()`` method to change or disable the policy at runtime, removing anything already expired under the new policy immediately
+  - New ``enforce_retention()`` method to force an immediate check on demand, bypassing the usual throttle
+  - New ``retention`` property to inspect the current policy
+  - Expired Points are checked automatically during insert and update operations.
+  - When the in-memory index is valid, ruling out expired data is an O(1) check and runs on every write; without a valid index, the full scan required is throttled via the new ``retention_check_interval`` constructor argument (default 100)
+
+**Bug Fixes:**
+
+* Fixed `Index.remove()` not keeping storage positions in sync with the timestamp index after removals.
+
 v1.2.0 - January 26, 2026
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
