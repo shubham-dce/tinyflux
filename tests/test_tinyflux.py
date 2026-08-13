@@ -1667,11 +1667,11 @@ def test_retention_off_by_default():
 
     assert db.retention is None
 
-    # Insert an ancient point and a fresh one with no policy set.
+    # Insert an old point and a fresh one with no retention policy.
     db.insert(Point(time=datetime.now(timezone.utc) - timedelta(days=3650)))
     db.insert(Point(time=datetime.now(timezone.utc)))
 
-    assert len(db) == 2  # nothing gets auto-removed without a policy
+    assert len(db) == 2
 
 
 def test_retention_constructor_validation():
@@ -1718,13 +1718,13 @@ def test_retention_constructor_validation():
             TinyFlux(storage=MemoryStorage, retention_check_interval=bad_value)
 
 
-def test_enforce_retention_is_noop_without_a_policy():
+def test_enforce_retention_noop():
     """Test that enforce_retention() is a no-op when retention is unset."""
     db = TinyFlux(storage=MemoryStorage)  # no retention configured
     db.insert(Point(time=datetime.now(timezone.utc) - timedelta(days=30)))
 
     assert db.enforce_retention() == 0  # nothing to enforce
-    assert len(db) == 1  # the ancient point is still there
+    assert len(db) == 1
 
 
 def test_enforce_retention_removes_expired_points():
@@ -1742,9 +1742,10 @@ def test_enforce_retention_removes_expired_points():
     # Second write is throttled (interval=1000), so this stays for now.
     db.insert(Point(time=now - timedelta(hours=5)))
 
-    assert len(db) == 2  # both points still present, throttle held it back
+    assert len(db) == 2
 
-    removed = db.enforce_retention()  # forces a check, bypassing throttle
+    # Force a check instead of waiting for the next interval.
+    removed = db.enforce_retention()
 
     assert removed == 1  # only the expired point comes out
     assert len(db) == 1
@@ -1752,7 +1753,7 @@ def test_enforce_retention_removes_expired_points():
 
 def test_retention_purges_preexisting_data_on_open(tmpdir):
     """Test that opening an existing store purges already-expired data."""
-    path = os.path.join(tmpdir, "retention.csv")  # real file on disk
+    path = os.path.join(tmpdir, "retention.csv")
     now = datetime.now(timezone.utc)
 
     # Write an old point and a new one with no retention policy yet.
@@ -1764,7 +1765,7 @@ def test_retention_purges_preexisting_data_on_open(tmpdir):
     # Reopen the same file, this time with a retention policy.
     db2 = TinyFlux(path, storage=CSVStorage, retention=timedelta(hours=1))
 
-    assert len(db2) == 1  # the old point was purged on open
+    assert len(db2) == 1
     assert db2.get(TagQuery().age == "new") is not None
     assert db2.get(TagQuery().age == "old") is None
 
@@ -1779,7 +1780,7 @@ def test_retention_removes_already_expired_point_on_insert():
     # This point is already 5 hours older than the 1-hour retention.
     db.insert(Point(time=now - timedelta(hours=5)))
 
-    assert len(db) == 0  # removed within the insert() call itself
+    assert len(db) == 0
     assert db.index.valid  # the removal path left the index in order
 
 
@@ -1821,3 +1822,90 @@ def test_retention_noop_on_empty_database():
     assert len(db) == 0
     # Exercise the empty-index path during initialization.
     assert db.index.empty
+
+
+def test_retention_all_points_expired_resets_database():
+    """Test that retention removing every Point resets the database."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    # Both points are already outside the 1-hour window.
+    db.insert(Point(time=now - timedelta(hours=4)))
+    db.insert(Point(time=now - timedelta(hours=5)))
+
+    assert len(db) == 0  # both got auto-removed
+    assert db.index.valid
+    assert db.index.empty
+
+
+def test_retention_out_of_order_insert():
+    """Test retention after an out-of-order insert invalidates the index."""
+    db = TinyFlux(storage=MemoryStorage, retention=timedelta(hours=1))
+    now = datetime.now(timezone.utc)
+
+    db.insert(Point(time=now))
+    assert db.index.valid 
+
+    # Older than the point above, so this invalidates the index.
+    db.insert(Point(time=now - timedelta(minutes=5)))
+
+    # Neither point is expired, but retention should still leave the index valid.
+    assert len(db) == 2
+    assert db.index.valid
+
+
+def test_retention_with_auto_index_disabled():
+    """Test retention checks and throttling with auto_index off."""
+    now = datetime.now(timezone.utc)
+
+    db = TinyFlux(
+        storage=MemoryStorage,
+        auto_index=False,
+        retention=timedelta(hours=1),
+    )
+    # The first write always triggers a retention check.
+    db.insert(Point(time=now - timedelta(hours=6)))
+
+    assert len(db) == 0
+
+    db2 = TinyFlux(
+        storage=MemoryStorage,
+        auto_index=False,
+        retention=timedelta(hours=1),
+        retention_check_interval=3,  # small, so throttling is easy to see
+    )
+
+    db2.insert(Point(time=now))
+    assert len(db2) == 1
+
+    # This write is throttled, so the expired point stays.
+    db2.insert(Point(time=now - timedelta(hours=6)))
+    assert len(db2) == 2
+
+    db2.insert(Point(time=now))
+    assert len(db2) == 3
+
+    # The third write since the last check makes retention due.
+    db2.insert(Point(time=now))
+    assert len(db2) == 3
+
+
+def test_enforce_retention_bypasses_throttle():
+    """Test that enforce_retention() ignores the write-count throttle."""
+    now = datetime.now(timezone.utc)
+
+    db = TinyFlux(
+        storage=MemoryStorage,
+        auto_index=False,
+        retention=timedelta(hours=1),
+        retention_check_interval=500,  # large, so throttle would block it
+    )
+    db.insert(Point(time=now))
+    db.insert(Point(time=now - timedelta(hours=4)))
+
+    assert len(db) == 2  # throttle is holding the expired point back
+
+    removed = db.enforce_retention()  # explicit call skips the throttle
+
+    assert removed == 1
+    assert len(db) == 1
